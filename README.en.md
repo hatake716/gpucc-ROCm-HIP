@@ -257,7 +257,6 @@ Linux (none) 6.12.6 #1 SMP x86_64 GNU/Linux
 
 ## Roadmap
 
-- Expand ROCm/HIP testing across additional RDNA/CDNA `gfx*` architectures and non-Nix distributions
 - Improve SSA optimization passes to narrow generated binary sizes toward `gcc -O2`
 - Expand `gpucc-client` drop-in compatibility for arbitrary build systems (CMake / Meson / Kbuild)
 - Broaden C23 / GNU kernel dialect coverage and reduce remaining compiler heuristics

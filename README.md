@@ -254,7 +254,6 @@ flowchart LR
 
 ## 今後の予定 (Roadmap)
 
-- 他の RDNA / CDNA `gfx*` アーキテクチャおよび非 Nix ディストリビューションでの動作検証拡大
 - 生成バイナリサイズ縮小に向けた SSA 最適化パスの拡充
 - CMake / Meson / Kbuild 向け `gpucc-client` ドロップイン互換性の向上
 - C23 / GNU カーネル拡張の網羅性向上

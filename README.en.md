@@ -53,31 +53,30 @@ All 13 kernel subsystems (`CGROUP2`, `LOOPBACK_V4`, `DUMMY_NET`, `TMPFS`, `OVERL
 
 In addition, custom kernel **`Ringo v4` (`7.4.0-ringo4`)** achieved **`2,562 / 2,562`** C TUs in **`29.172 s`** warm daemon time (`137` groups, `objtool fail=0`, `bzImage = 19,727,360 B` vs CPU `18,981,888 B`) with bit-identical QEMU/KVM parity. See [docs/rocm-hip.md](docs/rocm-hip.md) and [docs/linux-7.4.md](docs/linux-7.4.md).
 
-Furthermore, on the pure-C kernel configuration **`Ringo v4` (`7.4.0-ringo4-gpucc`)**, `gpucc` compiled all `2,567 / 2,567` built-in C TUs (`34.999 s`, `142` groups, `true_symless = 0`, `vmlinux = 105,487,000 B`, `bzImage = 19,436,544 B`), **`10,852 / 10,852`** in-tree loadable module leaf C TUs (`421.123 s`, `1,543` groups), **`4,465 / 4,465`** `*.mod.c` / `scripts/module-common.c` TUs (`0` GPU `.o` overwritten, `modpost` `0` unresolved symbols in `6.873 s`, `4,464 / 4,464` `.ko` link in `12.670 s`), and the out-of-tree `v4l2loopback` module (`3` GPU `.o` TUs → `138,480 B`, `vermagic` OK) — **`4,465` `.ko` modules / `17,887` total C TUs with `0` failures** — and passed QEMU/KVM live-boot verification (`3.509 s`, `DMESG_ERRORS = 0`, `fatal_lines = 0`) including live `modprobe` of GPU-compiled modules (`zram`, `v4l2loopback`, `sch_cake`), `ntsync`, `bore-io`, `ringo_teo`, `cgroup2`, `loopback`, `tmpfs`, `ext4`, and matching `WORKLOAD_HASH`.
+Furthermore, on the pure-C kernel configuration **`Ringo v4` (`7.4.0-ringo4-gpucc`)**, `gpucc` compiled all `2,567 / 2,567` built-in C TUs (`35.771 s`, `137` groups, `true_symless = 0`, `vmlinux = 105,423,056 B`, `bzImage = 19,452,928 B`, `link_wall = 23.978 s`), passed `objtool` with `0` failures while reducing built-in `objtool` warnings from `487 / 2,567` files / `1,647` warnings (`1,539` `unreachable instruction`) down to **`81 / 2,567` files / `375` warnings (`268` `unreachable instruction`, `-82.6%`)** (builder report `warn_files = 72 / 2,567`) with `0` `.rodata`/`.data` section overflows, compiled **`10,852 / 10,852`** in-tree loadable module leaf C TUs (`526.89 s`, `1,545` groups, `objtool fail = 0`, `warn_files = 70 / 10,852`), **`4,465 / 4,465`** `*.mod.c` / `scripts/module-common.c` TUs (grouped from `4,465` down to `2` via `__GPUCC_MODSTEM__` / `__GPUCC_MODIDENT__`, cutting `modfinal` time from `547.234 s` to **`139.291 s`** (`~3.9×` faster), `0` GPU `.o` overwritten, `modpost` `6.489 s`, `4,464 / 4,464` `.ko` link `13.747 s`, `host_lsmod_coverage = 161 / 162`), plus the out-of-tree `v4l2loopback` module — **`4,465` `.ko` modules / `17,887` total C TUs with `0` failures** — and passed QEMU/KVM live-boot verification (**`3.349 s`**, `UNAME_R = 7.4.0-ringo4-gpucc`, `DMESG_ERRORS = 0`, `fatal_lines = 0`, `RINGO_SYSCTLS = 22`, `PROC_VIEWS = 7`) including live `modprobe` of GPU-compiled modules (`zram`, `v4l2loopback`, `sch_cake`), `ntsync`, `bore-io`, `ringo_teo`, `cgroup2`, `loopback`, `tmpfs`, `ext4`, and matching `WORKLOAD_HASH`.
 
 ---
 
 ## Recent Updates
 
-- **Preprocessor Scaling & C23 `__VA_OPT__` Support (`src/gpu_preprocess.cuh`, `src/host_vfs.hpp`)**:
-  - Implemented C23 `__VA_OPT__(...)` across both recursive (`pp_substitute_and_expand`) and iterative (`pp_expand_iter` / `POP_SUBST_VAOPT`) macro expanders, and automatically suppressed incompatible fast-path flags (`VMD_FUNC_NO_RESCAN`, `VMD_CALL_WRAPPER`) on macros using `__VA_OPT__`.
-  - Widened macro hash-chain indices from 16-bit to 24-bit (`PP_MAX_MACROS_HARD = 0xFFFFFE`) while preserving the 16-byte `PpMacroVer` layout, and added `pp_choose_max_macros_per_tu()` to dynamically scale up to `589,824` macros/TU (`393,216` for PCH) for large driver builds.
-  - Added a deferred retry pass (`huge_mode`: max stack depth `128`, `48 MiB` scratch, `16 MiB` worker output) and `PpSpanSkip` compaction for giant macro-expansion chunks.
-  - Restricted Multi-PCH candidates to headers under `include/` whenever forced `-include` files are specified, preventing driver-local headers from polluting PCH caches.
-- **Codegen, Constant Evaluation & Inline ASM Fixes (`src/gpu_func_codegen.cuh`, `src/gpu_decl_pass.cuh`, `src/arch_d.cu`)**:
-  - Added `is_token_lval_mut()` to peel balanced parentheses around mutated lvalues (`(type)++`, `++(v)`, `&(v)`, `(v) = ...`) and detect GNU inline asm output/inout operands (`"=..."(v)` / `"+..."(v)`), fixing constant-folding miscompilations inside loops (such as Linux `for_class_mod_mem_type` / `strict_rwx.o` corrupting `MOD_DATA` page permissions; also tracks `last_inval_ts` and raises the scan cap to `16384`).
-  - Added `CF_KERNEL_MODEL` (`-fno-PIE`) `if` / `else if` / `else` constant-local state merging that preserves untouched constant locals even across forward `goto` branches (`dma_direct_alloc` pattern), alongside integer width truncation and dead constant-false `for`-loop elimination.
-  - Replaced the fixed `4 KB` / `8 KB` inline assembly template buffers with streaming expansion via `AsmStrCursor`, removing truncation limits.
-  - Added constant evaluation for string-literal subscripting (`"..."[idx]` respecting `CF_UNSIGNED_CHAR`) and Linux 7.4 `sizeof(struct { _Static_assert(...); }) == 0`.
-  - Propagated pointer declarator attributes (`__used__`, `__section__`, alignment) on block-scope `static` variables (`__ADDRESSABLE` preservation).
-  - Hardened parallel function splitting (`k_par_plan_splits`) with short constant-assignment barriers, minimum split-length guards, and in-chunk `&&label` validation, and pruned unreferenced `static` data relocations in `k_post_ir_finalize`.
-- **ELF Symbol Table Pruning (`src/gpu_elf.cuh`, `src/arch_abc.cu`, `src/arch_d.cu`)**:
-  - Passed `d_reloc_arena` into `k_elf_layout_tus` so undefined header `extern` symbols unreferenced by live code/data relocations (`is_referenced |= 32u`) are omitted from `.symtab` / `.strtab`, and moved chained-alias resolution Pass 2 ahead of symbol counting, reducing object sizes and `modpost` / linker overhead.
-- **AMDGPU (ROCm / HIP) Runtime Hardening (`src/main.cu`, `src/gpu_compat.cuh`, `src/arch_d.cu`)**:
-  - Raised default HIP `cudaLimitStackSize` from `49,152` to `131,072` bytes (tunable via `GPUCC_STACK_SIZE` in `16384..196608`) to prevent dynamic-stack faults/hangs on large kernel functions.
-  - Added `gpu_atomic_or_release_agent()` (agent-scope release) and `gpu_inv_scalar_cache()` (`__builtin_amdgcn_s_dcache_inv()`) to `k_arch_d_parse_to_ir` work-stealing loops for AMDGPU scalar-cache coherency.
-- **Expanded Regression Suite (`tests/kernel_features_test.c`, `Makefile`)**:
-  - Added regression coverage for parenthesized loop variables (`for_class_mod_mem_type`), `++(v)`, `&(v)`, `"+r"(v)`, block-scope `static` `__ADDRESSABLE` pointer attributes, and `-fno-PIE` (`CF_KERNEL_MODEL`) `if`-merge with forward `goto`, verified in both standard and `-fno-PIE` (`CF_KERNEL_MODEL`) runs during `make test`.
+- **RDNA3 ISA (`gfx1101`) Correctness, Spill Reduction & Daemon VRAM Pooling (`src/gpu_compat.cuh`, `src/arch_d.cu`, `src/gpu_parse_lean.cuh`, `src/main.cu`, `src/gpucc_client.c`)**:
+  - Added `s_waitcnt lgkmcnt(0)` immediately after `s_dcache_inv` (AMD RDNA3 ISA Sec. 8.3 & Sec. 16.5) to guarantee scalar cache invalidation completion before subsequent SMEM reads.
+  - Updated `gpu_get_smid()` to extract `SE_ID[20:18] | SA_ID[16] | WGP_ID[13:10]` in a single `S_GETREG_B32` (`HW_ID1 = 23`, Sec. 3.4.8), added 64-bit `gpu_wall_clock64()` + 20-bit masked `gpu_cycle_delta()` for `SHADER_CYCLES` wraparound safety (Sec. 3.4.10), and updated `__nanosleep()` to use 7-bit `S_SLEEP` `SIMM16` up to `127` (Sec. 5.1 / 16.5).
+  - Reduced register spilling via `GPUCC_LAUNCH_BOUNDS`, tuned daemon VRAM pool release thresholds (`GPUCC_AS` and `GPUCC_STACK_SIZE` forwarded in daemon mode), and added clear disconnect diagnostics in `gpucc-client`.
+- **Kernel Hardening Flags & Regression Suite (`src/common.cuh`, `src/main.cu`, `src/gpu_ir.cuh`, `src/gpu_x86_enc.cuh`, `src/host_mini_x86_asm.hpp`, `src/host_asm_emit.hpp`, `tests/hardening_test.c`, `Makefile`)**:
+  - Implemented `-fcf-protection=branch` (`endbr64` / `nocf_check`), `-mindirect-branch=thunk-extern` (retpoline), `-mfunction-return=thunk-extern` (rethunk), `-mharden-sls=all` (`int3`), and `-fstack-protector-strong` + `-mstack-protector-guard-reg=gs` (with `no_stack_protector`).
+  - Added [`tests/hardening_test.c`](tests/hardening_test.c) to `make test`, verified with `objtool --link --ibt --retpoline --rethunk --sls --orc --stackval --no-unreachable` (`0` warnings) and runtime canary failure detection (`sig=6`).
+- **`.rodata`/`.rela.rodata`, 4 MiB `.data` Cap with Fail-Loud Overflow Guard, WMI Strings & Function Attributes (`src/gpu_types.cuh`, `src/gpu_decl_pass.cuh`, `src/gpu_elf.cuh`, `src/arch_abc.cu`, `src/arch_d.cu`)**:
+  - Fixed parenthesized WMI string literals, `.rodata`/`.rela.rodata` relocations, function attributes (`noreturn`, `always_inline`, `nocf_check`, `no_stack_protector`), and `.rodata` zero-initialization bounds in `gpu_build_multi_pch`.
+  - Restored `CF_KERNEL_MODEL` `MAX_DATA_TU` to `4 MiB` (housing `kernel/printk/printk.o`'s 2.75 MiB `_printk_rb_static_infos` + 768 KiB `_descs`) and added fail-loud `.rodata`/`.data` overflow tracking (`TuEnv.data_overflow`, `tu_alloc_aligned`, `k_check_real_asm`).
+- **ELF / `objtool` Compatibility, Control-Flow Pruning & Deep Inlining (`src/host_elf_merge.hpp`, `src/gpu_func_codegen.cuh`, `src/arch_d.cu`)**:
+  - Normalized local relocations targeting `.data.rel.ro.c_jump_table` to `STT_SECTION + addend` (`rewrite_c_jump_table_reloc`).
+  - Propagated `stmt_terminated` cleanly across `__builtin_unreachable()` / `__builtin_trap()`, expression/statement expressions, `TK_IF`, `TK_DO` (including pure const `while (0)`/`while (1)` folding), `TK_WHILE`, and `TK_FOR`, cutting built-in `objtool` `unreachable instruction` warnings from `1,539` down to `268` (`-82.6%`).
+  - Raised `is_inline_asm == 1` `inline_depth` cap (`8` → `24`, `depth < 160`) and custom-section `static __always_inline` expansion cap (`4096` tokens), and aborted `PAR_SEQ` splits when an outer constant local changes across chunks (resolving `arch_atomic64_or`, `instrument_atomic_check_alignment`, and `ibt_selftest`).
+- **`*.mod.c` (`modfinal`) Group Consolidation Macros (`src/gpu_preprocess.cuh`)**:
+  - Added `__GPUCC_MODSTEM__` / `__GPUCC_MODIDENT__` macros so `4,465` per-module `-DKBUILD_MODNAME` invocations consolidate into `2` compile flag groups (`547.2 s` → `139.3 s`).
+- **Core Pipeline Foundations (Preprocessor Scaling, Constant Propagation & AMDGPU Stability)**:
+  - Includes C23 `__VA_OPT__`, 24-bit macro hash indexing (up to `589,824` macros/TU), giant-expansion `huge_mode`, parenthesized lvalue / inline-asm operand tracking (`is_token_lval_mut`), `CF_KERNEL_MODEL` `if`-merge forward-`goto` preservation, streaming `AsmStrCursor`, unreferenced extern pruning, and `cudaLimitStackSize = 131072` (`GPUCC_STACK_SIZE`).
 
 ---
 
@@ -125,11 +124,12 @@ By default, [`Makefile`](Makefile) auto-detects `GPU_ARCH` from `rocminfo` (fall
 nix develop . --command bash -lc 'make -j$(nproc) GPU_ARCH=gfx1100 && make test'
 ```
 
-Expected `make test` runs (`tests/c99_torture.c`, `tests/kernel_features_test.c` in standard and `-fno-PIE CF_KERNEL_MODEL` modes, `tests/asm_torture.c`):
+Expected `make test` runs (`tests/c99_torture.c`, `tests/kernel_features_test.c` in standard and `-fno-PIE CF_KERNEL_MODEL` modes, `tests/asm_torture.c`, and `tests/hardening_test.c`):
 - `C99 TORTURE SUITE: 39 PASSED, 0 FAILED`
 - `KERNEL FEATURES TEST: ALL PASSED`
 - `KERNEL FEATURES TEST: ALL PASSED` (`-fno-PIE CF_KERNEL_MODEL`)
 - `INLINE ASM TORTURE SUITE: ALL PASSED`
+- `HARDENING TEST SUITE: ALL PASSED (sig=6 code=0)` (`-mcmodel=kernel` hardening object + runtime stack-protector abort check)
 
 ### 3. Method 2: Standard Linux (Without Nix)
 

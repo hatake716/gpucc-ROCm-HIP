@@ -53,31 +53,30 @@
 
 また、カスタムカーネル **`Ringo v4`（`7.4.0-ringo4`）** でも built-in C `2,562 / 2,562` TU を **`29.172 s`**（137 フラグ群, `objtool fail=0`, `bzImage = 19,727,360 B` vs CPU `18,981,888 B`）で構築し、QEMU/KVM での完全一致を確認しています（詳細: [docs/rocm-hip.md](docs/rocm-hip.md), [docs/linux-7.4.md](docs/linux-7.4.md)）。
 
-さらに純 C 版カーネル構成 **`Ringo v4` (`7.4.0-ringo4-gpucc`)** では、built-in C `2,567 / 2,567` TU（`34.999 s`, `142` フラグ群, `true_symless = 0`, `vmlinux = 105,487,000 B`, `bzImage = 19,436,544 B`）に加え、in-tree ローダブルモジュール **`10,852 / 10,852` リーフ C TU**（`421.123 s`, `1,543` フラグ群）・`*.mod.c` / `scripts/module-common.c` **`4,465 / 4,465` TU**（GPU `.o` 上書き `0`、`modpost` 未解決エラー `0`、`6.873 s`、`4,464 / 4,464` `.ko` リンク `12.670 s`）、および out-of-tree モジュール `v4l2loopback`（`3` GPU `.o` TU → `138,480 B`, `vermagic` OK）を含む **全 `4,465` `.ko` モジュール / 合計 `17,887` C TU を失敗 `0` で GPU 一括構築** し、QEMU/KVM 実起動検証（`3.509 s`, `DMESG_ERRORS = 0`, `fatal_lines = 0`）にて GPU ビルド済みローダブルモジュール（`zram`, `v4l2loopback`, `sch_cake`）のライブ `modprobe`、`ntsync`、`bore-io`、`ringo_teo`、`cgroup2`、`loopback`、`tmpfs`、`ext4` および `WORKLOAD_HASH` 完全一致を確認しました。
+さらに純 C 版カーネル構成 **`Ringo v4` (`7.4.0-ringo4-gpucc`)** では、built-in C `2,567 / 2,567` TU（`35.771 s`, `137` フラグ群, `true_symless = 0`, `vmlinux = 105,423,056 B`, `bzImage = 19,452,928 B`, `link_wall = 23.978 s`）について、`objtool` 検証を `fail = 0` で通過し、built-in `objtool` 警告も従来の `487 / 2,567` ファイル・`1,647` 件（うち `unreachable instruction` `1,539` 件）から **`81 / 2,567` ファイル・`375` 件（うち `unreachable instruction` `268` 件 `-82.6%`）**（ビルダー計測 `warn_files = 72 / 2,567`）へ大幅に削減し、全 `.o` の `.rodata`/`.data` セクション超過・重複 `0` 件を達成しました。モジュール側でも in-tree ローダブルモジュール **`10,852 / 10,852` リーフ C TU**（`526.89 s`, `1,545` フラグ群, `objtool fail = 0`, `warn_files = 70 / 10,852`）、`*.mod.c` / `scripts/module-common.c` **`4,465 / 4,465` TU**（`__GPUCC_MODSTEM__` / `__GPUCC_MODIDENT__` により `4,465` → `2` フラグ群へ集約し `547.234 s` → **`139.291 s`** へ約 `3.9×` 高速化、GPU `.o` 上書き `0`、`modpost = 6.489 s`、`4,464 / 4,464` `.ko` リンク `13.747 s`、`host_lsmod_coverage = 161 / 162`）、および out-of-tree モジュール `v4l2loopback` を含む **計 `4,465` `.ko` モジュール / `17,887` C TU を失敗 `0` で GPU 一括構築** し、QEMU/KVM 実起動検証（**`3.349 s` PASS**, `UNAME_R = 7.4.0-ringo4-gpucc`, `DMESG_ERRORS = 0`, `fatal_lines = 0`, `RINGO_SYSCTLS = 22`, `PROC_VIEWS = 7`）にて GPU ビルド済みモジュールのライブ `modprobe`（`zram`, `v4l2loopback`, `sch_cake`）および `ntsync`, `bore-io`, `ringo_teo`, `cgroup2`, `loopback`, `tmpfs`, `ext4`, `WORKLOAD_HASH` の正常動作を確認しています。
 
 ---
 
 ## 最新の主な更新内容
 
-- **プリプロセッサ大規模化・C23 `__VA_OPT__` 対応 (`src/gpu_preprocess.cuh`, `src/host_vfs.hpp`)**:
-  - C23 `__VA_OPT__(...)` を再帰 (`pp_substitute_and_expand`)・反復 (`pp_expand_iter` / `POP_SUBST_VAOPT`) 双方で実装し、`__VA_OPT__` を含むマクロの非互換高速パス (`VMD_FUNC_NO_RESCAN` / `VMD_CALL_WRAPPER`) を自動抑止しました。
-  - マクロハッシュチェーン索引を 16-bit から 24-bit へ拡張（`PpMacroVer` 16 バイトレイアウト維持、`PP_MAX_MACROS_HARD = 0xFFFFFE`）し、大規模ドライバ向けに `pp_choose_max_macros_per_tu()` で TU あたり最大 `589,824` マクロ（PCH `393,216`）まで動的にスケールするよう強化しました。
-  - 大規模マクロ展開チャンク向けの遅延リトライパス（`huge_mode`: 最大展開スタック深度 `128`、スクラッチ `48 MiB`、ワーカー出力 `16 MiB`）と `PpSpanSkip` コンパクションを追加しました。
-  - `-include` 強制ヘッダ指定時は Multi-PCH 候補を `include/` 配下に限定し、ドライバ固有ローカルヘッダによる PCH 汚染を防止しました。
-- **コード生成・定数評価・インラインアセンブリ改善 (`src/gpu_func_codegen.cuh`, `src/gpu_decl_pass.cuh`, `src/arch_d.cu`)**:
-  - `is_token_lval_mut()` を追加し、括弧付き左辺値（`(type)++`, `++(v)`, `&(v)`, `(v) = ...`）および GNU インラインアセンブリ出力／入出力オペランド（`"=..."(v)` / `"+..."(v)`）を検出してループ内定数伝播の誤畳み込みを修正しました（Linux `for_class_mod_mem_type` / `strict_rwx.o` での `MOD_DATA` 権限破壊を解消。`last_inval_ts` 追跡およびスキャン上限 `16384` 拡張を含む）。
-  - カーネルモデル（`-fno-PIE` / `CF_KERNEL_MODEL`）の `if` / `else if` / `else` 定数ローカル状態マージを実装し、前方 `goto` を含む分岐でも未変更ローカルの定数伝播を維持（`dma_direct_alloc` パターン対応）、さらに整数幅切り詰め・定数偽 `for` ループ除去を追加しました。
-  - インラインアセンブリのテンプレート展開を `AsmStrCursor` によるストリーミング方式へ刷新し、従来の `4 KB` / `8 KB` 固定バッファ切り詰め制限を撤廃しました。
-  - 文字列リテラル添字（`"..."[idx]`、`CF_UNSIGNED_CHAR` 対応）および Linux 7.4 の `sizeof(struct { _Static_assert(...); }) == 0` の定数評価に対応しました。
-  - ブロックスコープ `static` 変数宣言でポインタ宣言子に付与された `__used__` / `__section__` / アライメント属性を正しく伝播（`__ADDRESSABLE` 等を保持）するよう修正しました。
-  - 並列関数分割（`k_par_plan_splits`）で短定数代入バリア・分割最小長ガード・チャンク内 `&&label` 解決検証を追加し、`k_post_ir_finalize` で未参照 `static` 変数のデータリロケーションを除去しました。
-- **ELF シンボルテーブル最適化 (`src/gpu_elf.cuh`, `src/arch_abc.cu`, `src/arch_d.cu`)**:
-  - `k_elf_layout_tus` へ `d_reloc_arena` を渡し、実際のコード／データリロケーションから参照される外部シンボルのみをマーク（`is_referenced |= 32u`）して未参照ヘッダ `extern` を `.symtab` / `.strtab` から除外しました。チェーンエイリアス解決 Pass 2 もシンボルカウント前に実行するよう修正し、ELF サイズとモジュールリンク・`modpost` 負荷を削減しています。
-- **AMDGPU (ROCm / HIP) 実行安定性の強化 (`src/main.cu`, `src/gpu_compat.cuh`, `src/arch_d.cu`)**:
-  - HIP ビルド時の既定デバイススタックサイズ（`cudaLimitStackSize`）を `49,152` → `131,072` バイトへ引き上げ（環境変数 `GPUCC_STACK_SIZE` で `16384..196608` の調整に対応）、大規模関数コンパイル時の動的スタック溢れによる GPU フォールト／ハングを解消しました。
-  - `k_arch_d_parse_to_ir` の並列ワークスティーリング同期に `gpu_atomic_or_release_agent()`（agent スコープ release）および `gpu_inv_scalar_cache()`（`__builtin_amdgcn_s_dcache_inv()`）を追加し、AMDGPU スカラキャッシュの可視性を保証しました。
-- **回帰テストの拡充 (`tests/kernel_features_test.c`, `Makefile`)**:
-  - 括弧付きループ変数（`for_class_mod_mem_type`）・`++(v)`・`&(v)`・`"+r"(v)`・ブロックスコープ `static` `__ADDRESSABLE` ポインタ属性・`-fno-PIE` (`CF_KERNEL_MODEL`) `if` マージ前方 `goto` パターンの回帰テストを追加し、`make test` で通常モードと `-fno-PIE` (`CF_KERNEL_MODEL`) モード双方を検証します。
+- **RDNA3 ISA (`gfx1101`) 正確性・スピル抑制・デーモン VRAM 管理 (`src/gpu_compat.cuh`, `src/arch_d.cu`, `src/gpu_parse_lean.cuh`, `src/main.cu`, `src/gpucc_client.c`)**:
+  - AMD RDNA3 ISA リファレンス（Sec. 8.3 / 16.5）に基づき `s_dcache_inv` 直後へ `s_waitcnt lgkmcnt(0)` を追加し、SMEM 無効化完了を保証しました。
+  - `S_GETREG_B32`（`HW_ID1 = 23`）から `SE_ID[20:18] | SA_ID[16] | WGP_ID[13:10]` を直接抽出する `gpu_get_smid()`（Sec. 3.4.8）、64-bit リアルタイムクロック `gpu_wall_clock64()` と 20-bit `SHADER_CYCLES` マスク差分 `gpu_cycle_delta()`（Sec. 3.4.10）、7-bit `S_SLEEP`（`SIMM16` 最大 `127`, Sec. 5.1 / 16.5）へ対応しました。
+  - `GPUCC_LAUNCH_BOUNDS` による RDNA3 レジスタスピル抑制、デーモンモード時の VRAM プール動的解放閾値見直し（`GPUCC_AS`・`GPUCC_STACK_SIZE` 環境変数引き継ぎ）、および `gpucc-client` 異常切断時の診断メッセージ出力を追加しました。
+- **カーネル Hardening フラグ対応と回帰テスト追加 (`src/common.cuh`, `src/main.cu`, `src/gpu_ir.cuh`, `src/gpu_x86_enc.cuh`, `src/host_mini_x86_asm.hpp`, `src/host_asm_emit.hpp`, `tests/hardening_test.c`, `Makefile`)**:
+  - `-fcf-protection=branch`（`endbr64` / `nocf_check`）、`-mindirect-branch=thunk-extern`（retpoline）、`-mfunction-return=thunk-extern`（rethunk）、`-mharden-sls=all`（`int3`）、`-fstack-protector-strong` + `-mstack-protector-guard-reg=gs`（`no_stack_protector` 含む）を実装しました。
+  - 新規 [`tests/hardening_test.c`](tests/hardening_test.c) を `make test` に組み込み、`objtool --link --ibt --retpoline --rethunk --sls --orc --stackval --no-unreachable` 警告 `0` 件およびスタックスマッシュ検出（`sig=6`）を検証しています。
+- **`.rodata`/`.rela.rodata`・`.data` 4 MiB 上限 & fail-loud オーバーフロー検出・WMI 文字列・属性対応 (`src/gpu_types.cuh`, `src/gpu_decl_pass.cuh`, `src/gpu_elf.cuh`, `src/arch_abc.cu`, `src/arch_d.cu`)**:
+  - WMI 括弧付き文字列、`.rodata` / `.rela.rodata` 出力、関数属性（`noreturn`, `always_inline`, `nocf_check`, `no_stack_protector`）、および Multi-PCH `gpu_build_multi_pch` での `.rodata` 末尾ゼロ初期化を修正しました。
+  - `CF_KERNEL_MODEL` の `MAX_DATA_TU` を `4 MiB` 確保して `kernel/printk/printk.o`（`_printk_rb_static_infos` 2.75 MiB + `_descs` 768 KiB）を収容し、`TuEnv.data_overflow`・`tu_alloc_aligned`・`k_check_real_asm` による fail-loud オーバーフロー検出を実装しました。
+- **ELF / `objtool` 互換性・制御フロー剪定・深いインライン展開 (`src/host_elf_merge.hpp`, `src/gpu_func_codegen.cuh`, `src/arch_d.cu`)**:
+  - `rewrite_c_jump_table_reloc` を追加し、`.data.rel.ro.c_jump_table` 向けローカルシンボル再配置を `STT_SECTION + addend` へ正規化しました。
+  - `__builtin_unreachable()` / `__builtin_trap()`・式文・文式・`TK_IF`・`TK_DO`（純定数 `while (0)` / `while (1)` 畳み込み含む）・`TK_WHILE`・`TK_FOR` で `stmt_terminated` を厳密伝播させ、built-in `objtool` の `unreachable instruction` 警告を `1,539` → `268` 件（`-82.6%`）へ削減しました。
+  - `is_inline_asm == 1` の `inline_depth` 上限を `8` → `24`（`depth < 160`）、custom section 参照 `static __always_inline` 展開上限を `4096` トークンへ拡大し、`PAR_SEQ` 並列分割で外部定数ローカルが変化した際の逐次フォールバックを追加しました（`arch_atomic64_or` / `instrument_atomic_check_alignment` / `ibt_selftest` を解消）。
+- **`*.mod.c` (`modfinal`) グループ集約マクロ (`src/gpu_preprocess.cuh`)**:
+  - `__GPUCC_MODSTEM__` / `__GPUCC_MODIDENT__` マクロを追加し、モジュールごとの `-DKBUILD_MODNAME` 違いを共通フラグ群へ集約可能にしました（`4,465` → `2` グループ、`modfinal` 時間 `547.2 s` → `139.3 s`）。
+- **基盤強化（プリプロセッサ拡張・定数伝播・AMDGPU 実行安定性）**:
+  - C23 `__VA_OPT__`・24-bit マクロ索引（TU あたり最大 `589,824` マクロ）・大規模展開 `huge_mode`、括弧付き左辺値 / インライン asm オペランド追跡 (`is_token_lval_mut`)、`CF_KERNEL_MODEL` `if` マージ前方 `goto` 対応、ストリーミング `AsmStrCursor`、未参照外部シンボル除去、`cudaLimitStackSize = 131072` 引き上げ (`GPUCC_STACK_SIZE`) を含みます。
 
 ---
 
@@ -126,11 +125,12 @@ nix develop . --command bash -lc 'make -j$(nproc) && make test'
 nix develop . --command bash -lc 'make -j$(nproc) GPU_ARCH=gfx1100 && make test'
 ```
 
-`make test` を実行すると以下 4 回のテストスイートが GPU でコンパイル・実行され、全件パスすることを確認できます。
+`make test` を実行すると以下 5 つのテストスイートが GPU でコンパイル・検証され、全件パスすることを確認できます。
 - `tests/c99_torture.c` -> `C99 TORTURE SUITE: 39 PASSED, 0 FAILED`
 - `tests/kernel_features_test.c` -> `KERNEL FEATURES TEST: ALL PASSED`
 - `tests/kernel_features_test.c` (`-fno-PIE` `CF_KERNEL_MODEL`) -> `KERNEL FEATURES TEST: ALL PASSED`
 - `tests/asm_torture.c` -> `INLINE ASM TORTURE SUITE: ALL PASSED`
+- `tests/hardening_test.c`（`-mcmodel=kernel` IBT/Retpoline/Rethunk/SLS/SSP オブジェクト生成 + ランタイムスタック保護検出） -> `HARDENING TEST SUITE: ALL PASSED (sig=6 code=0)`
 
 ### 3. 方法 B: Nix を使わない一般的な Linux での導入手順
 

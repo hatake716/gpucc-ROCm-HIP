@@ -326,6 +326,7 @@ static inline void emit_ir_func_body(
             }
             case IR_CALL_SYM: out.append("\tcall ", 6); append_sym(out, o.imm); out.push_back('\n'); break;
             case IR_CALL_R64: out.append("\tcall *", 7); out.append(reg64(o.r1)); out.push_back('\n'); break;
+            case IR_JMP_R64:  out.append("\tjmp *", 6); out.append(reg64(o.r1)); out.push_back('\n'); break;
             case IR_REP_MOVSB: out.append("\trep movsb\n", 11); break;
             case IR_REP_STOSB: out.append("\trep stosb\n", 11); break;
             case IR_BSWAP32: app_u1("bswapl", reg32(o.r1)); break;
@@ -369,6 +370,13 @@ static inline void emit_ir_func_body(
                 out.push_back('_');
                 append_clabel(out, o.imm);
                 out.append(":\n", 2);
+                if (o.r1 == 1u) {
+                    out.append("__gpucc_lbl_", 12); app_u64(out, sym_id);
+                    if (o.aux > 0) { out.append("_i", 2); app_u64(out, o.aux); }
+                    out.push_back('_');
+                    append_clabel(out, o.imm);
+                    out.append(":\n", 2);
+                }
                 break;
             case IR_INLINE_ASM:
                 out.append("#APP\n", 5);
@@ -903,6 +911,16 @@ static inline bool assemble_mini_funcs_inproc(
                     std::string_view cname = sv_from_packed(o.imm);
                     lbl.append(cname.data(), cname.size());
                     fctx.define_clabel(lbl, sec_idx, enc.pos());
+                    if (o.r1 == 1u) {
+                        std::string gsym;
+                        gsym.reserve(48);
+                        gsym.append("__gpucc_lbl_", 12);
+                        app_u64(gsym, fd.sym_id);
+                        if (o.aux > 0) { gsym.append("_i", 2); app_u64(gsym, o.aux); }
+                        gsym.push_back('_');
+                        gsym.append(cname.data(), cname.size());
+                        elf.define_label_sym(gsym, sec_idx, enc.pos());
+                    }
                     break;
                 }
                 case IR_RAW_BYTES:
@@ -1040,6 +1058,7 @@ static inline bool assemble_mini_funcs_inproc(
                 case IR_JCC:      enc.jcc_rel32(o.r1); break;
                 case IR_CALL_SYM: enc.call_sym(elf.intern_sym(sv_from_packed(o.imm))); break;
                 case IR_CALL_R64: enc.call_r64(o.r1); break;
+                case IR_JMP_R64:  enc.jmp_r64(o.r1); break;
                 case IR_REP_MOVSB: enc.rep_movsb(); break;
                 case IR_REP_STOSB: enc.rep_stosb(); break;
                 case IR_BSWAP32:  enc.bswap32(o.r1); break;

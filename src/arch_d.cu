@@ -2125,8 +2125,9 @@ __global__ void k_classify_inline4(
     uint32_t np = dt.members_count;
     uint64_t phash[8];
     for (uint32_t pi = 0; pi < np; pi++) {
-        if (ms + pi >= env.max_params || ty_is_agg(env.types[env.params[ms + pi].type_id])) return;
-        phash[pi] = env.params[ms + pi].name_hash;
+        if (ms + pi >= env.max_params) return;
+        phash[pi] = ty_is_agg(env.types[env.params[ms + pi].type_id])
+                    ? 0ULL : env.params[ms + pi].name_hash;
     }
 
     bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
@@ -2143,6 +2144,7 @@ __global__ void k_classify_inline4(
     bool needs_inline4 = false; // ONLY inline as i4 when body actually has asm / i1 call / guard / const-ret!
     bool has_const_ret = false;
     bool calls_i1_with_param = false;
+    bool calls_undef_extern = false;
 
     auto has_sub = [](const char* s, uint32_t n, const char* sub, uint32_t m) -> bool {
         if (m > n) return false;
@@ -2182,8 +2184,13 @@ __global__ void k_classify_inline4(
             }
         } else if (bk == TK_ASM) {
             needs_inline4 = true;
-        } else if (bk == TK_GOTO || bk == TK_STATIC || bk == TK_SWITCH ||
-                   bk == TK_WHILE || bk == TK_FOR || bk == TK_DO) {
+        } else if (bk == TK_DO) {
+            if (!(bp + 1u <= body_e && __ldg(f_kind + bp + 1u) == TK_LBRACE)) return;
+        } else if (bk == TK_WHILE) {
+            if (!(bp + 3u <= body_e && __ldg(f_kind + bp + 1u) == TK_LPAREN &&
+                  __ldg(f_kind + bp + 2u) == TK_INT && __ldg(f_val + bp + 2u) == 0ULL &&
+                  __ldg(f_kind + bp + 3u) == TK_RPAREN)) return;
+        } else if (bk == TK_GOTO || bk == TK_STATIC || bk == TK_SWITCH || bk == TK_FOR) {
             return;
         } else if (bk == TK_IDENT) {
             uint64_t bh = __ldg(f_val + bp);
@@ -2220,7 +2227,7 @@ __global__ void k_classify_inline4(
                                 q++;
                             }
                         }
-                    } else if (pass_idx == 1u && csid >= 0 && env.syms[csid].is_inline_asm == 4 && tlen <= 64u) {
+                    } else if (pass_idx >= 1u && csid >= 0 && env.syms[csid].is_inline_asm == 4 && tlen <= 128u) {
                         int pd = 1; uint32_t q = bp + 2u;
                         while (q <= body_e && pd > 0) {
                             uint8_t qk = __ldg(f_kind + q);
@@ -2235,12 +2242,18 @@ __global__ void k_classify_inline4(
                             q++;
                         }
                         needs_inline4 = true;
+                    } else if (csid >= 0 && env.syms[csid].kind == SYM_FUNC &&
+                               env.syms[csid].is_defined == 0 && env.syms[csid].linkage == LINK_EXTERN) {
+                        calls_undef_extern = true;
                     }
                 }
             }
         }
     }
-    if (!needs_inline4 && (fj.func_flags & 1u) != 0u && tlen <= 384u && has_const_ret) {
+    if (!needs_inline4 && ((fj.func_flags & 1u) != 0u && tlen <= 384u && has_const_ret)) {
+        needs_inline4 = true;
+    }
+    if (!needs_inline4 && calls_undef_extern && if_param_mask != 0u) {
         needs_inline4 = true;
     }
     if (calls_i1_with_param && (fj.func_flags & 1u) != 0u && tlen <= 128u) {
@@ -2814,7 +2827,7 @@ __global__ void k_icf_verify_canons(
         const IrOp* ops = d_ir_arena + fm.ir_off;
         for (uint32_t k = lane; k < fm.ir_len && !bad; k += 32u) {
             const IrOp o = ops[k];
-            if (o.op == IR_INLINE_ASM || o.op == IR_CLABEL || o.op == IR_ASM_BARRIER) {
+            if (o.op == IR_INLINE_ASM || o.op == IR_CLABEL || o.op == IR_ASM_BARRIER || o.op == IR_JMP_R64) {
                 bad = 1u;
             } else if (o.op == IR_LEA_RIP_RELOC) {
                 if (o.r2 != REL_SYM) {
@@ -2986,6 +2999,92 @@ __global__ void k_icf_clear_dead_canons(
         fj.reloc_count = 0;
         d_meta[jid].ir_len = 0;
     }
+}
+
+__global__ void k_ir_compact_collect(
+    const FuncJob* __restrict__ d_jobs,
+    const IrFuncMeta* __restrict__ d_meta,
+    uint32_t total_funcs,
+    uint32_t* __restrict__ d_lens,
+    uint32_t* __restrict__ d_retry_jids,
+    uint32_t* __restrict__ d_retry_cnt)
+{
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid >= total_funcs) return;
+    const FuncJob& fj = d_jobs[jid];
+    if ((fj.func_flags & 16u) || (fj.func_flags & 512u)) {
+        d_lens[jid] = 0u;
+        return;
+    }
+    if (fj.error_code == -99 || fj.error_code == -98) {
+        d_lens[jid] = 0u;
+        uint32_t ri = atomicAdd(d_retry_cnt, 1u);
+        d_retry_jids[ri] = jid;
+        return;
+    }
+    uint32_t ilen = d_meta[jid].ir_len;
+    d_lens[jid] = (fj.error_code == 0 && ilen > 0u) ? ilen : 0u;
+}
+
+__global__ void k_ir_compact_copy(
+    const IrOp* __restrict__ d_ir_arena,
+    IrOp* __restrict__ d_tmp_ir,
+    IrFuncMeta* __restrict__ d_meta,
+    const uint32_t* __restrict__ d_lens,
+    const uint32_t* __restrict__ d_new_offs,
+    uint32_t total_funcs)
+{
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t num_warps = (gridDim.x * blockDim.x) >> 5;
+    for (uint32_t jid = wid; jid < total_funcs; jid += num_warps) {
+        uint32_t len = d_lens[jid];
+        if (len == 0u) continue;
+        uint32_t src_off = d_meta[jid].ir_off;
+        uint32_t dst_off = d_new_offs[jid];
+        const ulonglong2* sp = reinterpret_cast<const ulonglong2*>(d_ir_arena + src_off);
+        ulonglong2*       dp = reinterpret_cast<ulonglong2*>(d_tmp_ir + dst_off);
+        for (uint32_t k = lane; k < len; k += 32u) {
+            dp[k] = sp[k];
+        }
+        __syncwarp();
+        if (lane == 0u) {
+            d_meta[jid].ir_off = dst_off;
+        }
+    }
+}
+
+__global__ void k_ir_compact_refresh_icf(
+    const FuncJob* __restrict__ d_jobs,
+    const uint32_t* __restrict__ d_icf_canon,
+    IrFuncMeta* __restrict__ d_meta,
+    uint32_t total_funcs)
+{
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid >= total_funcs) return;
+    const FuncJob& fj = d_jobs[jid];
+    if ((fj.func_flags & 512u) && !(fj.func_flags & 16u)) {
+        uint32_t cid = d_icf_canon[jid];
+        if (cid < total_funcs) {
+            d_meta[jid] = d_meta[cid];
+        }
+    }
+}
+
+__global__ void k_audit_live_jobs(
+    const FuncJob* __restrict__ d_jobs,
+    const IrFuncMeta* __restrict__ d_meta,
+    uint32_t total_funcs,
+    uint32_t* __restrict__ d_err_counts)
+{
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid >= total_funcs) return;
+    const FuncJob& fj = d_jobs[jid];
+    if (fj.func_flags & 16u) return;
+    if (fj.error_code == -99) atomicAdd(&d_err_counts[0], 1u);
+    else if (fj.error_code == -98) atomicAdd(&d_err_counts[1], 1u);
+    if (d_meta[jid].ir_len == 0u) atomicAdd(&d_err_counts[2], 1u);
 }
 
 // Kernel D1: Zero-Divergence 1-Warp-Per-Function Parser -> Compact Flat IR Arena!
@@ -3297,6 +3396,20 @@ __global__ void k_par_plan_splits(
             }
         }
         return;
+    }
+
+    for (uint32_t q = bs + 1u; q + 1u < be; q++) {
+        if (__ldg(kinds + q) == TK_GOTO && __ldg(kinds + q + 1u) == TK_STAR) {
+            if (fj.tok_len >= 1800u && d_solo_ids && d_solo_toks) {
+                uint32_t si = atomicAdd(&d_par_ctrl[7], 1u);
+                if (si < SOLO_MAX_ITEMS) {
+                    d_solo_ids[si]  = jid;
+                    d_solo_toks[si] = fj.tok_len;
+                    d_job_par_id[jid] = 0xFFFFFFFEu;
+                }
+            }
+            return;
+        }
     }
 
     uint8_t  mode = PAR_NONE;
@@ -4392,11 +4505,18 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         FuncJob& fj = d_jobs[jid];
 
         uint32_t est_ir = fj.tok_len * 6u + 1536u;
+        if (fj.error_code == -98) {
+            uint32_t prev_cap = d_meta[jid].ir_len;
+            uint32_t base = (prev_cap > est_ir) ? prev_cap : est_ir;
+            est_ir = (base < 4096u) ? 16384u : (base * 4u);
+        } else if (fj.error_code == -99 && d_meta[jid].ir_len > est_ir) {
+            est_ir = d_meta[jid].ir_len;
+        }
         if (est_ir > 512 * 1024u) est_ir = 512 * 1024u;
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
         if (ir_off + est_ir > ir_arena_cap) {
             fj.error_code = -99;
-            d_meta[jid] = {0, 0, 0, 0};
+            d_meta[jid] = {0, est_ir, 0, 0};
             if (pdesc) pdesc->skel_ok = 0;
             return;
         }
@@ -4430,7 +4550,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
 
         uint32_t actual_ir = (fc.a.pos <= est_ir) ? fc.a.pos : est_ir;
         if (pdesc) pdesc->skel_ir_off = ir_off;
-        d_meta[jid] = {ir_off, actual_ir, 0, 0};
+        d_meta[jid] = {ir_off, fc.a.overflow ? est_ir : actual_ir, 0, 0};
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
         if (d_trace) {
             uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
@@ -4681,6 +4801,52 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
 
 // Kernel D1b: 32-Lane Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
 // Crushes SQLite (2 TUs, 3017 funcs) from 22.84ms -> <0.5ms and FFmpeg from 13.08ms -> ~1.5ms!
+struct PostIrStaticSpan {
+    uint32_t sid;
+    uint32_t start;
+    uint32_t end;
+    uint8_t  sec;
+    uint8_t  pad[3];
+};
+
+__device__ __noinline__ bool post_ir_top_asms_mention(
+    const TuEnv& env, const char* __restrict__ d_src, uint32_t sid)
+{
+    if (env.num_top_asms == 0u) return false;
+    if (!env.asm_text || env.num_top_asms > 64u) return true;
+    const SymRec& sym = env.syms[sid];
+    const char* nm = nullptr;
+    uint32_t nl = 0u;
+    if (sym.asm_name_len > 0u) {
+        nm = tu_str_ptr(env, d_src, sym.asm_name_off);
+        nl = sym.asm_name_len;
+    } else {
+        nm = tu_str_ptr(env, d_src, sym.name_off);
+        nl = sym.name_len;
+    }
+    if (!nm || nl == 0u) return false;
+    auto is_id_ch = [](unsigned char c) -> bool {
+        return ((uint32_t)((c | 32u) - 'a') <= 25u) || ((uint32_t)(c - '0') <= 9u) || c == '_' || c == '$';
+    };
+    for (uint32_t a = 0u; a < env.num_top_asms && a < 64u; a++) {
+        uint32_t aoff = env.top_asm_offs[a];
+        uint32_t alen = env.top_asm_lens[a];
+        if (aoff + alen > env.asm_text_cap || alen < nl) continue;
+        const char* txt = env.asm_text + aoff;
+        for (uint32_t p = 0u; p + nl <= alen; p++) {
+            if (txt[p] != nm[0]) continue;
+            if (p > 0u && is_id_ch((unsigned char)txt[p - 1u])) continue;
+            if (p + nl < alen && is_id_ch((unsigned char)txt[p + nl])) continue;
+            bool eq = true;
+            for (uint32_t q = 1u; q < nl; q++) {
+                if (txt[p + q] != nm[q]) { eq = false; break; }
+            }
+            if (eq) return true;
+        }
+    }
+    return false;
+}
+
 __global__ void k_post_ir_seed(
     const char* __restrict__ d_src,
     const TuDesc* __restrict__ d_tus,
@@ -4698,11 +4864,55 @@ __global__ void k_post_ir_seed(
         if (tid == 0) env.has_real_asm = (env.num_top_asms > 0) ? 1u : 0u;
         return;
     }
+    __shared__ PostIrStaticSpan s_svars[512];
+    __shared__ uint32_t s_n_svars;
+    __shared__ uint32_t s_svars_ovf;
+    if (tid == 0u) { s_n_svars = 0u; s_svars_ovf = 0u; }
+    __syncthreads();
+
     uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
-    for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
-        const RelocRec& rr = env.data_relocs[k];
-        if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
-            atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 4u);
+    if (env.num_data_relocs > 0u) {
+        for (uint32_t s = tid; s < nsyms; s += blockDim.x) {
+            const SymRec& sym = env.syms[s];
+            if (sym.kind == SYM_VAR && sym.is_defined) {
+                if (sym.linkage != LINK_STATIC || sym.section >= SEC_FIRST_CUSTOM ||
+                    (sym.is_referenced & 18u) != 0u || post_ir_top_asms_mention(env, d_src, s)) {
+                    atomicOr((uint32_t*)&env.syms[s].is_referenced, 4u);
+                } else if (sym.section == SEC_DATA || sym.section == SEC_RODATA) {
+                    uint32_t tid_t = sym.type_id;
+                    uint32_t sz = (tid_t < env.max_types) ? env.types[tid_t].size : 0u;
+                    if (sz > 0u && sym.val >= 0) {
+                        uint32_t idx = atomicAdd(&s_n_svars, 1u);
+                        if (idx < 512u) {
+                            s_svars[idx] = { s, (uint32_t)sym.val, (uint32_t)sym.val + sz, sym.section, {0,0,0} };
+                        } else {
+                            s_svars_ovf = 1u;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        uint32_t n_sv = (s_n_svars < 512u) ? s_n_svars : 512u;
+        for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
+            const RelocRec& rr = env.data_relocs[k];
+            if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
+                bool root_reloc = s_svars_ovf || (rr.src_sec != SEC_DATA && rr.src_sec != SEC_RODATA);
+                if (!root_reloc) {
+                    bool matched_static = false;
+                    for (uint32_t m = 0u; m < n_sv; m++) {
+                        if (s_svars[m].sec == rr.src_sec && rr.offset >= s_svars[m].start && rr.offset < s_svars[m].end) {
+                            matched_static = true;
+                            if (env.syms[s_svars[m].sid].is_referenced & 4u) root_reloc = true;
+                            break;
+                        }
+                    }
+                    if (!matched_static) root_reloc = true;
+                }
+                if (root_reloc) {
+                    atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 4u);
+                }
+            }
         }
     }
     for (uint32_t s = tid; s < nsyms; s += blockDim.x) {
@@ -4719,9 +4929,70 @@ __global__ void k_post_ir_seed(
     for (uint32_t i = tid; i < fc; i += blockDim.x) {
         FuncJob& fj = d_jobs[fs + i];
         bool is_root = ((fj.func_flags & 32u) != 0) ||
-                       (env.num_top_asms > 0 && !(fj.func_flags & 1u)) ||
+                       (env.num_top_asms > 0 && !(fj.func_flags & 1u) && fj.sym_id < nsyms &&
+                        post_ir_top_asms_mention(env, d_src, fj.sym_id)) ||
                        (fj.sym_id < nsyms && (env.syms[fj.sym_id].linkage != LINK_STATIC || (env.syms[fj.sym_id].is_referenced & 6u) != 0));
         if (is_root) fj.func_flags |= 4u;
+    }
+}
+
+__global__ void k_post_ir_prop_data_relocs(
+    TuEnv* __restrict__ d_envs,
+    uint32_t num_tus,
+    uint32_t* __restrict__ d_changed)
+{
+    uint32_t tu = blockIdx.x;
+    if (tu >= num_tus) return;
+    TuEnv& env = d_envs[tu];
+    if (env.num_data_relocs == 0u) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
+
+    __shared__ PostIrStaticSpan s_live[512];
+    __shared__ uint32_t s_n_live;
+    __shared__ uint32_t s_ovf;
+    if (tid == 0u) { s_n_live = 0u; s_ovf = 0u; }
+    __syncthreads();
+
+    for (uint32_t s = tid; s < nsyms; s += blockDim.x) {
+        const SymRec& sym = env.syms[s];
+        if (sym.kind == SYM_VAR && sym.is_defined && sym.linkage == LINK_STATIC &&
+            (sym.section == SEC_DATA || sym.section == SEC_RODATA) &&
+            (sym.is_referenced & 4u) != 0u && sym.val >= 0) {
+            uint32_t tid_t = sym.type_id;
+            uint32_t sz = (tid_t < env.max_types) ? env.types[tid_t].size : 0u;
+            if (sz > 0u) {
+                uint32_t idx = atomicAdd(&s_n_live, 1u);
+                if (idx < 512u) {
+                    s_live[idx] = { s, (uint32_t)sym.val, (uint32_t)sym.val + sz, sym.section, {0,0,0} };
+                } else {
+                    s_ovf = 1u;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t nl = (s_n_live < 512u) ? s_n_live : 512u;
+    if (nl == 0u && !s_ovf) return;
+    for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
+        const RelocRec& rr = env.data_relocs[k];
+        if (rr.target_kind != REL_SYM || rr.target_id >= nsyms) continue;
+        if (env.syms[rr.target_id].is_referenced & 4u) continue;
+        if (rr.src_sec != SEC_DATA && rr.src_sec != SEC_RODATA) continue;
+        bool hit = (s_ovf != 0u);
+        if (!hit) {
+            for (uint32_t m = 0u; m < nl; m++) {
+                if (s_live[m].sec == rr.src_sec && rr.offset >= s_live[m].start && rr.offset < s_live[m].end) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (hit) {
+            uint32_t old = atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 4u);
+            if ((old & 4u) == 0u) atomicOr(d_changed, 1u);
+        }
     }
 }
 
@@ -4762,7 +5033,7 @@ __global__ void k_post_ir_scan(
         uint32_t my_asm = 0u;
         for (uint32_t k = lane; k < fm.ir_len; k += 32u) {
             const IrOp o = ops[k];
-            if (o.op == IR_INLINE_ASM) my_asm = 1u;
+            if (o.op == IR_INLINE_ASM || o.op == IR_JMP_R64 || (o.op == IR_CLABEL && o.r1 != 0u)) my_asm = 1u;
             if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 uint32_t tsid = (uint32_t)o.imm;
@@ -4837,6 +5108,27 @@ __global__ void k_post_ir_finalize(
     if (my_asm) atomicAdd(&s_live_asm, my_asm);
     __syncthreads();
     if (tid == 0) {
+        if (env.num_data_relocs > 0u) {
+            uint32_t ndr = env.num_data_relocs;
+            uint32_t w = 0u;
+            for (uint32_t k = 0u; k < ndr; k++) {
+                const RelocRec& rr = env.data_relocs[k];
+                bool drop = false;
+                if (rr.type == 0u) drop = true;
+                if (!drop && (rr.src_sec == SEC_DATA || rr.src_sec == SEC_RODATA) &&
+                    rr.target_kind == REL_SYM && rr.target_id < nsyms) {
+                    const SymRec& ts = env.syms[rr.target_id];
+                    if (ts.kind == SYM_FUNC && ts.linkage == LINK_LOCAL && ts.is_defined == 0) {
+                        drop = true;
+                    }
+                }
+                if (!drop) {
+                    if (w != k) env.data_relocs[w] = rr;
+                    w++;
+                }
+            }
+            env.num_data_relocs = w;
+        }
         if (env.num_top_asms > 0 || s_live_asm > 0) env.has_real_asm = 1u;
         else env.has_real_asm = 0u;
     }
@@ -5933,6 +6225,8 @@ void gpu_run_backend_arch_d(
                     ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, 0u);
                 k_classify_inline4<<<bg, 128>>>(
                     ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, 1u);
+                k_classify_inline4<<<bg, 128>>>(
+                    ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, 2u);
             }
         } else if (tr) {
             CUDA_CHECK(cudaEventRecord(se_c1));
@@ -6036,6 +6330,7 @@ void gpu_run_backend_arch_d(
 
     IrOp*       d_ir_arena = P.ir_arena.ensure<IrOp>(IR_ARENA_CAP);
     IrFuncMeta* d_meta     = P.meta.ensure<IrFuncMeta>(job_alloc);
+    CUDA_CHECK(cudaMemsetAsync(d_meta, 0, sizeof(IrFuncMeta) * job_alloc));
     CUDA_CHECK(cudaMemsetAsync(d_bumps, 0, sizeof(uint32_t) * 6));
     CUDA_CHECK(cudaMemsetAsync(d_bumps + 9, 0, sizeof(uint32_t)));
 
@@ -6333,6 +6628,67 @@ void gpu_run_backend_arch_d(
             }
         }
 
+        auto compact_and_retry_ir = [&](bool refresh_icf_dups) {
+            if (total_funcs == 0u) return;
+            for (int round = 0; round < 8; round++) {
+                uint32_t cur_ir_used = 0u;
+                CUDA_CHECK(cudaMemcpy(&cur_ir_used, d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+                uint32_t* d_lens       = d_keys_in;
+                uint32_t* d_retry_jids = d_keys_out;
+                uint32_t* d_new_offs   = d_vals_in;
+                uint32_t* d_retry_cnt  = d_bumps + 40;
+                CUDA_CHECK(cudaMemsetAsync(d_retry_cnt, 0, sizeof(uint32_t)));
+                k_ir_compact_collect<<<icf_blocks, 256>>>(
+                    d_jobs, d_meta, total_funcs, d_lens, d_retry_jids, d_retry_cnt);
+                uint32_t h_retry_cnt = 0u;
+                CUDA_CHECK(cudaMemcpy(&h_retry_cnt, d_retry_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                if (cur_ir_used <= IR_ARENA_CAP && h_retry_cnt == 0u) return;
+
+                if (cur_ir_used > IR_ARENA_CAP) {
+                    size_t tb_s = 0;
+                    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_s, d_lens, d_new_offs, total_funcs));
+                    d_tmp = P.cub_tmp.ensure<uint8_t>(tb_s + 16);
+                    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(d_tmp, tb_s, d_lens, d_new_offs, total_funcs));
+
+                    uint32_t last_off = 0u, last_len = 0u;
+                    CUDA_CHECK(cudaMemcpy(&last_off, d_new_offs + (total_funcs - 1u), sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(&last_len, d_lens + (total_funcs - 1u), sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+                    uint32_t total_compact_ir = last_off + last_len;
+                    if (total_compact_ir >= IR_ARENA_CAP) {
+                        fprintf(stderr, "gpucc FATAL: compacted IR (%u) >= IR_ARENA_CAP (%u)!\n", total_compact_ir, IR_ARENA_CAP);
+                        exit(1);
+                    }
+
+                    if (total_compact_ir > 0u) {
+                        IrOp* d_tmp_ir = nullptr;
+                        CUDA_CHECK(cudaMalloc(&d_tmp_ir, sizeof(IrOp) * (size_t)total_compact_ir));
+                        k_ir_compact_copy<<<warp_blocks, 128>>>(d_ir_arena, d_tmp_ir, d_meta, d_lens, d_new_offs, total_funcs);
+                        CUDA_CHECK(cudaMemcpy(d_ir_arena, d_tmp_ir, sizeof(IrOp) * (size_t)total_compact_ir, cudaMemcpyDeviceToDevice));
+                        CUDA_CHECK(cudaFree(d_tmp_ir));
+                    }
+                    CUDA_CHECK(cudaMemcpy(d_bumps + 1, &total_compact_ir, sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    if (refresh_icf_dups && enable_icf) {
+                        k_ir_compact_refresh_icf<<<icf_blocks, 256>>>(d_jobs, d_icf_canon, d_meta, total_funcs);
+                    }
+                    if (tr) {
+                        fprintf(stderr, "[TRACE-IR-COMPACT] round=%d was=%u compact=%u/%u retry=%u\n",
+                                round, cur_ir_used, total_compact_ir, IR_ARENA_CAP, h_retry_cnt);
+                        fflush(stderr);
+                    }
+                }
+                if (h_retry_cnt == 0u) break;
+
+                CUDA_CHECK(cudaMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
+                uint32_t fb_blks = ((h_retry_cnt + 1u) >> 1 < main_blocks) ? ((h_retry_cnt + 1u) >> 1) : main_blocks;
+                if (fb_blks < 1u) fb_blks = 1u;
+                launch_parse(fb_blks, 64u, 2u, d_retry_jids, h_retry_cnt);
+            }
+        };
+
+        compact_and_retry_ir(false);
+
         // 5b. Cross-TU GPU ICF Verification & Rare Fallback (ONLY for canonicals with rodata/asm/mismatched linkage!)
         if (enable_icf) {
             k_icf_verify_canons<<<warp_blocks, 128>>>(
@@ -6348,6 +6704,7 @@ void gpu_run_backend_arch_d(
                 if (fb_blks < 1u) fb_blks = 1u;
                 launch_parse(fb_blks, 64u, 2u, d_icf_fb, n_icf_fb);
             }
+            compact_and_retry_ir(true);
         }
         // 5c. 256-Thread-Per-Array Parallel Deferred Local Static Array Initializer (xbmdec/xpmdec/etc.)!
         {
@@ -6368,6 +6725,7 @@ void gpu_run_backend_arch_d(
                 ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
                 enable_icf ? d_icf_canon : nullptr, enable_icf ? d_icf_ok : nullptr, total_funcs);
             CUDA_CHECK(cudaMemsetAsync(d_par_ctrl + 8, 0, sizeof(uint32_t)));
+            k_post_ir_prop_data_relocs<<<num_tus, 128>>>(d_envs, num_tus, d_par_ctrl + 8);
             k_post_ir_mark<<<mark_blocks, 256>>>(d_envs, d_jobs, total_funcs, d_par_ctrl + 8);
             uint32_t h_chg = 0;
             CUDA_CHECK(cudaMemcpy(&h_chg, d_par_ctrl + 8, sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -6377,6 +6735,18 @@ void gpu_run_backend_arch_d(
             k_icf_mark_keep<<<icf_blocks, 256>>>(d_jobs, d_icf_canon, total_funcs);
         }
         k_post_ir_finalize<<<num_tus, 128>>>(d_tus, d_envs, d_jobs, d_meta, num_tus);
+
+        CUDA_CHECK(cudaMemsetAsync(d_bumps + 41, 0, sizeof(uint32_t) * 3u));
+        k_audit_live_jobs<<<icf_blocks, 256>>>(d_jobs, d_meta, total_funcs, d_bumps + 41);
+        uint32_t h_audit[3] = {0u, 0u, 0u};
+        CUDA_CHECK(cudaMemcpy(h_audit, d_bumps + 41, sizeof(uint32_t) * 3u, cudaMemcpyDeviceToHost));
+        if (h_audit[1] > 0u || h_audit[2] > 0u) {
+            fprintf(stderr, "gpucc WARNING: live job audit func_ovf=%u zero_ir_live=%u\n", h_audit[1], h_audit[2]);
+        }
+        if (h_audit[0] > 0u) {
+            fprintf(stderr, "gpucc FATAL: %u live function(s) failed IR allocation (error_code=-99) after IR compaction!\n", h_audit[0]);
+            exit(1);
+        }
     }
     CUDA_CHECK(cudaEventRecord(P.ev1));
     CUDA_CHECK(cudaEventSynchronize(P.ev1));
@@ -6474,8 +6844,8 @@ void gpu_run_backend_arch_d(
     uint32_t ir_used = 0;
     CUDA_CHECK(cudaMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (ir_used > IR_ARENA_CAP) {
-        fprintf(stderr, "gpucc WARNING: IR_ARENA_CAP overflow (%u > %u)!\n", ir_used, IR_ARENA_CAP);
-        ir_used = IR_ARENA_CAP;
+        fprintf(stderr, "gpucc FATAL: IR_ARENA_CAP overflow (%u > %u)!\n", ir_used, IR_ARENA_CAP);
+        exit(1);
     }
     uint32_t* d_ir_to_byte  = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
     uint8_t*  d_code_arena  = P.code_arena.ensure<uint8_t>(CODE_ARENA_CAP);
@@ -6503,8 +6873,8 @@ void gpu_run_backend_arch_d(
     {
         uint32_t h_cr[2] = {0, 0};
         CUDA_CHECK(cudaMemcpy(h_cr, d_bumps + 2, sizeof(uint32_t) * 2, cudaMemcpyDeviceToHost));
-        if (h_cr[0] > CODE_ARENA_CAP)  fprintf(stderr, "gpucc WARNING: CODE_ARENA_CAP overflow (%u > %u)!\n", h_cr[0], CODE_ARENA_CAP);
-        if (h_cr[1] > RELOC_ARENA_CAP) fprintf(stderr, "gpucc WARNING: RELOC_ARENA_CAP overflow (%u > %u)!\n", h_cr[1], RELOC_ARENA_CAP);
+        if (h_cr[0] > CODE_ARENA_CAP)  { fprintf(stderr, "gpucc FATAL: CODE_ARENA_CAP overflow (%u > %u)!\n", h_cr[0], CODE_ARENA_CAP); exit(1); }
+        if (h_cr[1] > RELOC_ARENA_CAP) { fprintf(stderr, "gpucc FATAL: RELOC_ARENA_CAP overflow (%u > %u)!\n", h_cr[1], RELOC_ARENA_CAP); exit(1); }
     }
 
     // Fast 8-byte GPU check for Mini-GAS (1) / Full-GAS (2): skips 945KB h_envs_post D2H on non-kernel builds!

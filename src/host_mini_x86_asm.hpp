@@ -462,6 +462,7 @@ struct HostX64Enc {
         emit32(0);
     }
     inline void call_r64(uint8_t r) { rex(false, 0, 0, r); emit8(0xFF); modrm(3, 2, r); }
+    inline void jmp_r64(uint8_t r) { rex(false, 0, 0, r); emit8(0xFF); modrm(3, 4, r); }
     inline void rep_movsb() { emit8(0xF3); emit8(0xA4); }
     inline void rep_stosb() { emit8(0xF3); emit8(0xAA); }
     inline void bswap32(uint8_t r) { rex(false, 0, 0, r); emit8(0x0F); emit8(0xC8 + (r & 7)); }

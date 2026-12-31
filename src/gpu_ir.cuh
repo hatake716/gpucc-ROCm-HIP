@@ -54,6 +54,7 @@ enum IrOpcode : uint8_t {
     IR_JCC,          // r1 = cc, target_ir_idx in imm
     IR_CALL_SYM,     // imm = sym_id
     IR_CALL_R64,     // r1 = reg
+    IR_JMP_R64,      // r1 = reg
     IR_REP_MOVSB,
     IR_REP_STOSB,
     IR_BSWAP32, IR_BSWAP64, IR_BSR32, IR_BSR64, IR_BSF32, IR_BSF64, IR_POPCNT32, IR_POPCNT64,
@@ -174,6 +175,9 @@ struct X64IrRec {
     __device__ __forceinline__ void clabel(uint32_t off, uint32_t len, uint32_t inline_id = 0) {
         emit_ir(IR_CLABEL, 0, 0, ((uint64_t)len << 32) | (uint64_t)off, inline_id);
     }
+    __device__ __forceinline__ void mark_clabel_addr_taken(uint32_t code_pos) {
+        if (code_pos < cap && ops[code_pos].op == IR_CLABEL) ops[code_pos].r1 = 1u;
+    }
     __device__ __forceinline__ void ret()   { emit_ir(IR_RET); }
     __device__ __forceinline__ void leave() { emit_ir(IR_LEAVE); }
     __device__ __forceinline__ void push(uint8_t r) { emit_ir(IR_PUSH, r); }
@@ -273,6 +277,7 @@ struct X64IrRec {
     }
     __device__ __forceinline__ void call_sym(uint32_t sym_id) { emit_ir(IR_CALL_SYM, 0, 0, sym_id); }
     __device__ __forceinline__ void call_r64(uint8_t r) { emit_ir(IR_CALL_R64, r); }
+    __device__ __forceinline__ void jmp_r64(uint8_t r) { emit_ir(IR_JMP_R64, r); }
     __device__ __forceinline__ void rep_movsb() { emit_ir(IR_REP_MOVSB); }
     __device__ __forceinline__ void rep_stosb() { emit_ir(IR_REP_STOSB); }
 
@@ -412,7 +417,8 @@ __device__ inline void opt_regalloc_warp(
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
-        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) my_asm = 1u;
+        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES ||
+            op == IR_JMP_R64 || (op == IR_CLABEL && ops[i].r1 != 0u)) my_asm = 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
             if (sid < nsyms) {
@@ -1085,6 +1091,7 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_JCC:      a.jcc_rel32(o.r1, 0); break;
             case IR_CALL_SYM: a.call_sym((uint32_t)o.imm); break;
             case IR_CALL_R64: a.call_r64(o.r1); break;
+            case IR_JMP_R64:  a.jmp_r64(o.r1); break;
             case IR_REP_MOVSB: a.rep_movsb(); break;
             case IR_REP_STOSB: a.rep_stosb(); break;
             case IR_BSWAP32:  a.bswap32(o.r1); break;

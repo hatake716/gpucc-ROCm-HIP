@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="docs/linux-7.4.md">Official Linux 7.4 Parity</a> &middot;
   <a href="docs/rocm-hip.md">ROCm / HIP &amp; Ringo v4</a> &middot;
   <a href="docs/architecture.md">Architecture</a> &middot;
   <a href="docs/benchmarks.md">Benchmarks</a> &middot;
@@ -20,25 +21,26 @@
 
 ---
 
-### AMD ROCm / HIP Port & Ringo v4 (`7.4.0-ringo4`) Verification
+### AMD ROCm / HIP Port & Official Linux 7.4 (`7.4.0`) Parity
 
-This repository ports [`gpucc`](https://github.com/kklemon/gpucc) to **AMD ROCm / HIP** (tested on **Radeon RX 7800 XT / `gfx1101`**, RDNA3 Wave32, ROCm 7.2.4, via [`flake.nix`](flake.nix)) and validates it by compiling all **2,562 built-in C translation units** of the **Linux 7.4.0 Ringo v4 (`7.4.0-ringo4`)** kernel on GPU (`0` failures, `objtool` `fail=0`) and verifying bit-identical QEMU/KVM execution against the host's running CPU-compiled Ringo v4 kernel (`/run/booted-system/kernel`).
+This repository ports [`gpucc`](https://github.com/kklemon/gpucc) to **AMD ROCm / HIP** (tested on **Radeon RX 7800 XT / `gfx1101`**, RDNA3 Wave32, ROCm 7.2.4, via [`flake.nix`](flake.nix)) and verifies **100% feature and SHA-256 hash parity** on **official Linux 7.4 (`7.4.0`)** built from a **100% identical `.config`** against **`gcc (GCC) 16.2.0`** — alongside all **2,562 built-in C translation units** of the **Linux 7.4.0 Ringo v4 (`7.4.0-ringo4`)** kernel.
 
 ```bash
 # Enter the ROCm 7.2.4 / HIP Nix devShell, build gpucc, and run test suites
 nix develop && make -j$(nproc) && make test
 
-# Run the Ringo v4 Linux 7.4.0 GPU build, link, and CPU-vs-GPU QEMU/KVM parity harness
-python3 scripts/test_ringo_v4.py --phase all
+# Run official Linux 7.4 CPU vs GPU compile, link, and 3x QEMU/KVM parity harness
+python3 scripts/test_linux_7_4.py --phase all --extra-gpu-boots 2
 ```
 
-| Verification Metric | GPU (`RX 7800 XT` / `gpucc`) | CPU (`/run/booted-system/kernel`) |
-|---|---|---|
-| **Built-in C TUs Compiled on GPU** | **2,562 / 2,562** (`29.172 s` warm daemon across 137 groups) | — |
-| **Post-Link GPU `.o` Integrity** | **2,562 / 2,562 SHA256 untouched**, `vmlinux` + `bzImage` (`19,727,360 B`) | `bzImage` (`18,981,888 B`) |
-| **QEMU/KVM Runtime Parity** | `7.4.0-ringo4`, `NTSYNC=yes`, `SCHED_BORE=1`, `22` sysctls, `36` crypto, bit-identical `TMPFS`/`EXT4`/`WORKLOAD` SHA256, `0` faults | Exact bit-identical match (`all_passed: true`) |
+| Verification Target | GPU (`RX 7800 XT` / `gpucc`) | CPU Baseline | Parity & Speed |
+|---|---|---|---|
+| **Official Linux 7.4 (`7.4.0`) Compile** | **2,947 / 2,947 C TUs OK** (`40.991 s` warm daemon, `objtool` `fail=0`) | `gcc 16.2.0 -j16` (`179.237 s`) | **4.37× speedup**, `true_symless=0` |
+| **Official Linux 7.4 Post-Link & Boot** | **2,947 / 2,947 SHA256 untouched**, `bzImage` (`20,051,456 B`) | `bzImage` (`11,802,112 B`) | Identical `.config`, **0** faults across **3/3** GPU boots |
+| **Official Linux 7.4 QEMU/KVM Check** | **44 / 44 checks PASS**: `SECCOMP`, `TCP_V4`/`V6`, `UDP_V4`, `AF_ALG`, `IO_URING`, `NTSYNC`, `EXT4` (NVMe/VirtIO), `OVERLAYFS`, `NAMESPACES`, `MMAP_COW`, `CGROUP2` | Exact match | **100% bit-identical hashes** (`all_passed: true`) |
+| **Ringo v4 (`7.4.0-ringo4`) Build & Boot** | **2,562 / 2,562 C TUs OK** (`29.172 s` warm daemon), `bzImage` (`19,727,360 B`) | Running host kernel (`18,981,888 B`) | Bit-identical QEMU/KVM parity (`all_passed: true`) |
 
-See [docs/rocm-hip.md](docs/rocm-hip.md) for Wave32 architecture details, Linux 7.4 compiler fixes, full benchmark breakdowns, and the intentional Kconfig mitigation delta (`MITIGATION_SRSO`/retpoline/IBT).
+See [docs/linux-7.4.md](docs/linux-7.4.md) for full official Linux 7.4 build metrics and bit-identical SHA-256 digests, and [docs/rocm-hip.md](docs/rocm-hip.md) for Wave32 architecture details and Ringo v4 verification.
 
 ---
 
@@ -151,6 +153,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 
 ## Documentation
 
+- [docs/linux-7.4.md](docs/linux-7.4.md) — Official Linux 7.4 (`7.4.0`) unified-`.config` CPU-vs-GPU parity report, fixes, and hashes
 - [docs/rocm-hip.md](docs/rocm-hip.md) — AMD ROCm / HIP Wave32 port, Linux 7.4 compiler fixes, and Ringo v4 verification
 - [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
 - [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks

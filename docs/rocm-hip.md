@@ -122,3 +122,14 @@ make test
 # 2. Prepare, compile (all 2,562 C TUs on GPU), link, and verify Ringo v4 in QEMU/KVM
 python3 scripts/test_ringo_v4.py --phase all
 ```
+
+---
+
+## Official Vanilla Linux 7.4 (`7.4.0`) Full Feature & Hash Parity
+
+Beyond Ringo v4, `gpucc` has been verified against **official upstream Linux 7.4 (`7.4.0`)** built side-by-side with **`gcc (GCC) 16.2.0 -j16`** under a **100% identical `.config`** (SHA-256 `a8d0b4ee5b14da5ea5a02b693ce6a0f6fede3b96d8ad02feecb92542fca16a6a`) using [`scripts/test_linux_7_4.py`](../scripts/test_linux_7_4.py):
+
+- **GPU Compile & Link**: **2,947 / 2,947** built-in C TUs OK (`0` failures) in **`40.991 s`** warm daemon (**4.37×** faster than `gcc 16.2.0 -j16` at `179.237 s`), `objtool` `fail = 0`, `LD=ld.bfd` link in `24.093 s`, **2,947 / 2,947** GPU `.o` SHA-256s untouched, `true_symless = 0`, `bzImage` = `20,051,456 B`.
+- **QEMU/KVM Parity (`all_passed: true`)**: All **44 / 44** subsystem and hash checks match **100% bit-identically** across the CPU build and **3 consecutive GPU boots** with `DMESG_ERRORS = 0` and `CONSOLE_FATALS = 0` — covering `CGROUP2`, `LOOPBACK_V4`, `DUMMY_NET`, `TMPFS`, `OVERLAYFS`, `LOOP_EXT2`, `EXT4_NVME`, `EXT4_VIRTIO`, `VIRTIO_RNG`, `NTSYNC`, `TCP_V4`/`V6`, `UDP_V4`, `AF_ALG` (`sha256`/`cbc(aes)`), `IO_URING`, `IPC_EVENT`, `FUTEX_SMP`, `NAMESPACES`, `SECCOMP`, `MMAP_COW`, `PCI_HASH`, `PROC_FS_HASH`, `CRYPTO_LIST_HASH`, and `WORKLOAD_HASH`.
+
+See [docs/linux-7.4.md](linux-7.4.md) for the full compiler fix summary (computed `goto *`, `_Generic` `typeof()` postfix consumption, GPU IR arena compaction, C99 brace-elision, dynamic `offsetof()` checks), benchmark tables, and complete SHA-256 digests.

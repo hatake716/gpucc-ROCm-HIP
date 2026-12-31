@@ -1213,10 +1213,13 @@ __device__ __noinline__ void pp_substitute_and_expand(
     PpExpCtx& ctx, uint32_t line_no, int32_t mid,
     const char* arg_buf, const uint32_t* arg_off, const uint32_t* arg_len, int nargs,
     PpOutBuf& out, const int32_t* hideset, int hs_len, int depth,
-    uint32_t pre_exp_mask = 0u)
+    uint32_t pre_exp_mask = 0u,
+    const int32_t* arg_hs = nullptr, int arg_hs_len = -1)
 {
     const PpVfsShared& sh = *ctx.sh;
     PpScratch& scr = *ctx.scr;
+    const int32_t* exp_arg_hs = arg_hs ? arg_hs : hideset;
+    int exp_arg_hs_len = (arg_hs && arg_hs_len >= 0) ? arg_hs_len : hs_len;
 
     const VfsMacroDef& m = sh.defs[ctx.st->macros[mid].def_id];
     const char* body = sh.text + m.body_off;
@@ -1245,7 +1248,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
     // Ultra-fast path 2: VMD_FUNC_NO_RESCAN -> emit directly into `out`!
     if ((m.flags & VMD_FUNC_NO_RESCAN) && !ctx.for_if_expr) {
         if (sh.nr_segs && m.nr_seg_cnt > 0) {
-            pp_expand_nr_segs<TRACK_MUT>(ctx, line_no, m, arg_buf, arg_off, arg_len, nargs, out, hideset, hs_len, depth);
+            pp_expand_nr_segs<TRACK_MUT>(ctx, line_no, m, arg_buf, arg_off, arg_len, nargs, out, exp_arg_hs, exp_arg_hs_len, depth);
             return;
         }
         uint64_t p_fchar_mask = 0;
@@ -1329,7 +1332,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                                 if (!pp_slice_needs_expand<TRACK_MUT>(a, al, ctx.bloom, ctx.gbloom, ctx.for_if_expr, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
                                     out.puts(a, al);
                                 } else {
-                                    pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, out, hideset, hs_len, depth + 1);
+                                    pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, out, exp_arg_hs, exp_arg_hs_len, depth + 1);
                                 }
                             }
                             if (!out.overflow && out.len <= out.cap) {
@@ -1399,8 +1402,8 @@ __device__ __noinline__ void pp_substitute_and_expand(
     uint32_t avail = (scr.pos < scr.cap) ? (scr.cap - scr.pos) : 0;
     uint32_t mneed = (nargs > 4) ? ((uint32_t)nargs * (uint32_t)sizeof(PpArgMemo)) : 0u;
     uint32_t want = blen * 2u + arg_bytes * 4u + 65536u;
-    if (want > 196608u) want = 196608u;
-    if (avail > 8192u && want > (avail * 3u) / 4u) want = (avail * 3u) / 4u;
+    if (want > 262144u) want = 262144u;
+    if (avail > 8192u && want > avail / 2u) want = avail / 2u;
     if (mneed > 0 && avail > mneed + 1024u && want > avail - mneed - 64u) want = avail - mneed - 64u;
     char* sub_buf = scr.alloc(want, sub_cap);
     if (sub_cap < 16) { scr.restore(smark); return; }
@@ -1550,7 +1553,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                             if (was_pre || !pp_slice_needs_expand<TRACK_MUT>(a, al, ctx.bloom, ctx.gbloom, ctx.for_if_expr, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
                                 sub.puts(a, al);
                             } else {
-                                pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, sub, hideset, hs_len, depth + 1);
+                                pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, sub, exp_arg_hs, exp_arg_hs_len, depth + 1);
                             }
                         }
                         if (!sub.overflow && sub.len <= sub.cap && (pidx < 4 || extra_memo)) {
@@ -2007,6 +2010,8 @@ __device__ __noinline__ void pp_expand_buffer(
 
                 const int32_t* eff_hs = hideset;
                 int eff_hs_len = hs_len;
+                const int32_t* orig_hs = hideset;
+                int orig_hs_len = hs_len;
                 uint32_t alias_hs_mark = scr.mark();
                 if (m0.num_params < 0 && (m0.extra_flags & VMDX_SINGLE_IDENT)) {
                     uint32_t hcap = 0;
@@ -2295,7 +2300,7 @@ __device__ __noinline__ void pp_expand_buffer(
                                 if (!pp_slice_needs_expand<TRACK_MUT>(a, al, bloom, ctx.gbloom, false, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
                                     out.puts(a, al);
                                 } else {
-                                    pp_expand_buffer<TRACK_MUT>(ctx, cur_line, a, al, out, eff_hs, eff_hs_len, depth + 1);
+                                    pp_expand_buffer<TRACK_MUT>(ctx, cur_line, a, al, out, orig_hs, orig_hs_len, depth + 1);
                                 }
                             }
                             if (paren_wrap_mode) out.putc(')');
@@ -2323,6 +2328,7 @@ __device__ __noinline__ void pp_expand_buffer(
                         bool tiny_1p_cc = (m.num_params == 1 && !m.is_variadic && raw_a_l <= 12u);
                         bool use_cc = (!TRACK_MUT && !ctx.for_if_expr && !out.overflow && no_trail_paren &&
                                        arg_lines == 0 && raw_a_l <= 512u && ctx.ccache != nullptr &&
+                                       eff_hs == orig_hs && eff_hs_len == orig_hs_len &&
                                        !(m.flags & (VMD_FUNC_NO_RESCAN | VMD_PASTE_SUFFIX)) &&
                                        (m.body_len >= 48u || tiny_1p_cc));
                         uint64_t cc_h1 = 0, cc_h2 = 0;
@@ -2355,7 +2361,7 @@ __device__ __noinline__ void pp_expand_buffer(
                         ctx.min_hs_hit = 9999;
                         if (m.body_len > 0) {
                             if ((m.flags & VMD_FUNC_NO_RESCAN) && !ctx.for_if_expr && sh.nr_segs && m.nr_seg_cnt > 0) {
-                                pp_expand_nr_segs<TRACK_MUT>(ctx, cur_line, m, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth);
+                                pp_expand_nr_segs<TRACK_MUT>(ctx, cur_line, m, in, arg_off, arg_len, nargs, out, orig_hs, orig_hs_len, depth);
                             } else {
                                 uint32_t c_pre_mask = 0u;
                                 if (!TRACK_MUT && !ctx.for_if_expr && skips && sk_idx < num_skips) {
@@ -2373,7 +2379,7 @@ __device__ __noinline__ void pp_expand_buffer(
                                         }
                                     }
                                 }
-                                pp_substitute_and_expand<TRACK_MUT>(ctx, cur_line, mid, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth, c_pre_mask);
+                                pp_substitute_and_expand<TRACK_MUT>(ctx, cur_line, mid, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth, c_pre_mask, orig_hs, orig_hs_len);
                             }
                         }
                         bool call_dyn = ctx.used_dynamic_builtin;
@@ -2827,6 +2833,7 @@ struct PpIterFrame {
             uint32_t post_j;
             uint32_t s_aoff0, s_alen0; // inline storage for fast 1-param arg so no scratch needed!
             int16_t  nargs;
+            int16_t  arg_hs_len;
             uint8_t  cur_pidx;
             uint8_t  n_skips;
             uint8_t  arg_memo_st[4];
@@ -2858,7 +2865,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     const char* arg_buf, const uint32_t* arg_off, const uint32_t* arg_len, int nargs,
     uint32_t s_aoff0, uint32_t s_alen0, bool use_inline_1p,
     PpOutBuf& dst_out, const int32_t* eff_hs, int eff_hs_len,
-    uint8_t depth, uint32_t pre_exp_mask)
+    uint8_t depth, uint32_t pre_exp_mask, int arg_hs_len = -1)
 {
     const PpTuState&   st  = *ctx.st;
     const PpVfsShared& sh  = *ctx.sh;
@@ -2867,11 +2874,43 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     uint32_t def_id = st.macros[mid].def_id;
     const VfsMacroDef& m = sh.defs[def_id];
     if (m.body_len == 0) return false;
+    int eff_arg_hs_len = (arg_hs_len >= 0) ? arg_hs_len : eff_hs_len;
 
     if ((m.flags & VMD_PASTE_SUFFIX) && nargs >= 1) {
         uint32_t a0o = use_inline_1p ? s_aoff0 : arg_off[0];
         uint32_t a0l = use_inline_1p ? s_alen0 : arg_len[0];
         if (pp_try_paste_suffix_ni(m, sh, arg_buf, a0o, a0l, dst_out)) return false;
+    }
+
+    // Zero-scratch fast path for pure single-stringify macros (e.g. `#define __stringify_1(x...) #x`)!
+    if ((m.flags & VMD_HAS_HASH) && m.num_params >= 0 && m.body_len <= 32u) {
+        const char* b = sh.text + m.body_off;
+        uint32_t bs = 0u, be = m.body_len;
+        while (bs < be && is_space_ch((unsigned char)b[bs])) bs++;
+        while (be > bs && is_space_ch((unsigned char)b[be - 1u])) be--;
+        if (be - bs >= 2u && b[bs] == '#' && b[bs + 1u] != '#') {
+            uint32_t p = bs + 1u;
+            while (p < be && is_space_ch((unsigned char)b[p])) p++;
+            if (p < be && is_ident_start_ch((unsigned char)b[p])) {
+                uint32_t id_s = p++;
+                while (p < be && is_ident_cont_ch((unsigned char)b[p])) p++;
+                if (p == be) {
+                    uint32_t id_len = p - id_s;
+                    uint64_t ih = fnv1a_hash(b + id_s, id_len);
+                    int pidx = pp_find_param_idx(m, sh, b + id_s, id_len, ih);
+                    if (pidx >= 0) {
+                        bool valid = (pidx < nargs);
+                        uint32_t aoff = 0u, alen = 0u;
+                        if (valid) {
+                            aoff = use_inline_1p ? s_aoff0 : arg_off[pidx];
+                            alen = use_inline_1p ? s_alen0 : arg_len[pidx];
+                        }
+                        pp_emit_arg_stringified(arg_buf, aoff, alen, valid, dst_out);
+                        return false;
+                    }
+                }
+            }
+        }
     }
 
     if ((m.flags & VMD_FUNC_NO_RESCAN) && sh.nr_segs && m.nr_seg_cnt > 0) {
@@ -2894,7 +2933,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
         PpIterFrame& nf = stk[parent_sp + 1];
         nf.kind = ITF_NRSEG; nf.pop_act = pop_act; nf.depth = depth; nf.sub_flags = sflags;
         nf.cur_line = cur_line; nf.scr_mark = smark; nf.i = 0; nf.in_len = m.nr_seg_cnt;
-        nf.in = sh.text + m.body_off; nf.out = dst_out; nf.hs = eff_hs; nf.hs_len = (int16_t)eff_hs_len;
+        nf.in = sh.text + m.body_off; nf.out = dst_out; nf.hs = eff_hs; nf.hs_len = (int16_t)eff_arg_hs_len;
         nf.u.nrseg.nr_seg_off = m.nr_seg_off;
         nf.u.nrseg.def_id     = def_id;
         nf.u.nrseg.arg_buf    = arg_buf;
@@ -2950,8 +2989,8 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     uint32_t avail = (scr.pos < scr.cap) ? (scr.cap - scr.pos) : 0u;
     uint32_t mneed = (nargs > 4) ? ((uint32_t)nargs * (uint32_t)sizeof(PpArgMemo)) : 0u;
     uint32_t want  = m.body_len * 2u + arg_bytes * 4u + 65536u;
-    if (want > 196608u) want = 196608u;
-    if (avail > 8192u && want > (avail * 3u) / 4u) want = (avail * 3u) / 4u;
+    if (want > 262144u) want = 262144u;
+    if (avail > 8192u && want > avail / 2u) want = avail / 2u;
     if (mneed > 0 && avail > mneed + 1024u && want > avail - mneed - 64u) want = avail - mneed - 64u;
     uint32_t sub_cap = 0;
     char* sub_buf = scr.alloc(want, sub_cap);
@@ -2988,6 +3027,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     sf.u.subst.arg_off      = use_inline_1p ? &sf.u.subst.s_aoff0 : arg_off;
     sf.u.subst.arg_len      = use_inline_1p ? &sf.u.subst.s_alen0 : arg_len;
     sf.u.subst.nargs        = (int16_t)nargs;
+    sf.u.subst.arg_hs_len   = (int16_t)eff_arg_hs_len;
     sf.u.subst.n_skips      = 0u;
     sf.u.subst.pre_exp_mask = pre_exp_mask;
     sf.u.subst.p_fchar_mask = pp_build_param_fchar_mask_ni(m, sh);
@@ -3190,7 +3230,8 @@ __device__ __forceinline__ bool pp_slice_needs_expand_fast(
 __device__ __noinline__ bool pp_iter_dispatch_func_ni(
     PpExpCtx& ctx, PpIterFrame* stk, int& sp, PpOutBuf& out,
     uint32_t& cur_line, uint32_t& i, uint32_t j, uint32_t next_sk_s,
-    int32_t mid, const int32_t* eff_hs, int eff_hs_len, uint32_t alias_hs_mark, bool& pushed)
+    int32_t mid, const int32_t* eff_hs, int eff_hs_len, uint32_t alias_hs_mark, bool& pushed,
+    int orig_hs_len = -1)
 {
     const PpTuState&   st    = *ctx.st;
     const PpVfsShared& sh    = *ctx.sh;
@@ -3199,6 +3240,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
     PpIterFrame&       f     = stk[sp];
     const char*        in    = f.in;
     uint32_t           in_len = f.in_len;
+    int eff_arg_hs_len = (orig_hs_len >= 0) ? orig_hs_len : eff_hs_len;
 
     uint32_t k = j;
     while (k < in_len) {
@@ -3375,7 +3417,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
             PpIterFrame& cf = stk[sp + 1];
             cf.kind = ITF_SCAN; cf.pop_act = POP_PAREN_DONE; cf.depth = f.depth + 1u; cf.sub_flags = 0;
             cf.cur_line = cur_line; cf.scr_mark = 0; cf.i = 0; cf.in_len = al;
-            cf.in = a; cf.out = out; cf.hs = eff_hs; cf.hs_len = (int16_t)eff_hs_len;
+            cf.in = a; cf.out = out; cf.hs = eff_hs; cf.hs_len = (int16_t)eff_arg_hs_len;
             cf.u.scan.skips = nullptr; cf.u.scan.num_skips = 0; cf.u.scan.sk_idx = 0; cf.u.scan.next_sk_s = UINT32_MAX;
             cf.u.scan.last_fmid = -1; cf.u.scan.last_fout_l = 0;
             sp++; pushed = true; return true;
@@ -3406,7 +3448,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         PpIterFrame& nf = stk[sp + 1];
         nf.kind = ITF_NRSEG; nf.pop_act = POP_NRSEG_DONE; nf.depth = f.depth; nf.sub_flags = nsflags;
         nf.cur_line = cur_line; nf.scr_mark = nsmark; nf.i = 0; nf.in_len = m.nr_seg_cnt;
-        nf.in = sh.text + m.body_off; nf.out = out; nf.hs = eff_hs; nf.hs_len = (int16_t)eff_hs_len;
+        nf.in = sh.text + m.body_off; nf.out = out; nf.hs = eff_hs; nf.hs_len = (int16_t)eff_arg_hs_len;
         nf.u.nrseg.nr_seg_off = m.nr_seg_off;
         nf.u.nrseg.def_id     = m_def_id;
         nf.u.nrseg.arg_buf    = in;
@@ -3432,6 +3474,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
     bool tiny_cc = ((m.num_params == 1 && !m.is_variadic && raw_a_l <= 16u) ||
                     (m.num_params <= 4 && !m.is_variadic && raw_a_l <= 32u && m.body_len >= 12u));
     bool use_cc = (!out.overflow && no_trail_paren && arg_lines == 0 &&
+                   orig_hs_len < 0 &&
                    raw_a_l <= 256u && m.num_params <= 6 && ctx.ccache != nullptr &&
                    !(m.flags & (VMD_FUNC_NO_RESCAN | VMD_PASTE_SUFFIX)) &&
                    (m.body_len >= 48u || tiny_cc));
@@ -3483,7 +3526,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
     if (m.body_len > 0 &&
         pp_iter_start_macro_body_ni(ctx, stk, sp, POP_FUNC_DONE, cur_line, mid,
                                     in, arg_off, arg_len, nargs, s_aoff0, s_alen0, fast_1p_done,
-                                    f.out, eff_hs, eff_hs_len, f.depth, c_pre_mask)) {
+                                    f.out, eff_hs, eff_hs_len, f.depth, c_pre_mask, eff_arg_hs_len)) {
         sp++;
         pushed = true;
         return true;
@@ -3523,6 +3566,7 @@ __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
     const VfsMacroDef& m0 = sh.defs[st.macros[mid].def_id];
     const int32_t* eff_hs = f.hs;
     int eff_hs_len = f.hs_len;
+    int orig_hs_len = f.hs_len;
     uint32_t alias_hs_mark = scr.mark();
     if (m0.extra_flags & VMDX_SINGLE_IDENT) {
         uint32_t hcap = 0;
@@ -3536,7 +3580,7 @@ __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
     uint32_t m_def_id = st.macros[mid].def_id;
     const VfsMacroDef& m = sh.defs[m_def_id];
     if (m.num_params >= 0) {
-        return pp_iter_dispatch_func_ni(ctx, stk, sp, out, cur_line, i, j, next_sk_s, mid, eff_hs, eff_hs_len, alias_hs_mark, pushed);
+        return pp_iter_dispatch_func_ni(ctx, stk, sp, out, cur_line, i, j, next_sk_s, mid, eff_hs, eff_hs_len, alias_hs_mark, pushed, orig_hs_len);
     }
 
     if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(' '); i = j; return true; }
@@ -4176,7 +4220,7 @@ __device__ __forceinline__ void pp_expand_iter(
                                     PpIterFrame& cf = stk[sp + 1];
                                     cf.kind = ITF_SCAN; cf.pop_act = POP_SUBST_ARG; cf.depth = f.depth + 1u; cf.sub_flags = 0;
                                     cf.cur_line = f.cur_line; cf.scr_mark = 0; cf.i = 0; cf.in_len = al;
-                                    cf.in = a; cf.out = out; cf.hs = f.hs; cf.hs_len = f.hs_len;
+                                    cf.in = a; cf.out = out; cf.hs = f.hs; cf.hs_len = f.u.subst.arg_hs_len;
                                     cf.u.scan.skips = nullptr; cf.u.scan.num_skips = 0; cf.u.scan.sk_idx = 0; cf.u.scan.next_sk_s = UINT32_MAX;
                                     cf.u.scan.last_fmid = -1; cf.u.scan.last_fout_l = 0;
                                     sp++; pushed = true; break;
@@ -12639,7 +12683,7 @@ inline void run_gpu_preprocessor(
             if (stage_cap < 128ULL * 1024 * 1024) stage_cap = 128ULL * 1024 * 1024;
             if (stage_cap > 512ULL * 1024 * 1024) stage_cap = 512ULL * 1024 * 1024;
             d_stage_buf = C.stage_buf.ensure<char>(stage_cap);
-            const uint32_t exp_scratch_sz  = 524288u;
+            const uint32_t exp_scratch_sz  = 1048576u;
             const uint32_t worker_out_cap  = 393216u;
 
             auto launch_expand_tu_sorted = [&](const uint32_t* d_h, uint32_t n_h,

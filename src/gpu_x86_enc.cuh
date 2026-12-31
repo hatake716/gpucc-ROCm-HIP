@@ -152,6 +152,7 @@ struct X64Asm {
     __device__ __forceinline__ void asm_barrier() {}
     __device__ __forceinline__ void inline_asm(uint32_t, uint32_t) {}
     __device__ __forceinline__ void clabel(uint32_t, uint32_t, uint32_t = 0) {}
+    __device__ __forceinline__ void mark_clabel_addr_taken(uint32_t) {}
     __device__ __forceinline__ void ret() { emit8(0xC3); }
     __device__ __forceinline__ void leave() { emit8(0xC9); }
     __device__ __forceinline__ void push(uint8_t r) { if (r >= 8) emit8(0x41); emit8(0x50 + (r & 7)); }
@@ -374,6 +375,9 @@ struct X64Asm {
     }
     __device__ __forceinline__ void call_r64(uint8_t r) {
         rex(false, 0, 0, r); emit8(0xFF); modrm(3, 2, r);
+    }
+    __device__ __forceinline__ void jmp_r64(uint8_t r) {
+        rex(false, 0, 0, r); emit8(0xFF); modrm(3, 4, r);
     }
 
     // Block memory copy / fill (uses RDI, RSI, RCX)

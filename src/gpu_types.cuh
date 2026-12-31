@@ -156,6 +156,7 @@ struct SymRec {
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
+    uint32_t sym_size;      // byte size of defined function symbol (st_size)
     uint32_t asm_name_off;  // optional __asm__("...") override in d_src (0 if none)
     uint32_t asm_name_len;
     uint32_t alias_off;     // optional __attribute__((alias("..."))) target in d_src

@@ -164,6 +164,7 @@ struct DaemonCachedFile {
     uint64_t g_hash = 0;
     std::string g_name;
     bool     guard_checked = false;
+    bool     has_computed_inc = false;
     std::vector<VfsIncReq> incs;
 };
 
@@ -374,6 +375,7 @@ struct HostVfsBuilder {
 
     std::vector<std::vector<int32_t>> file_direct_incs;
     std::vector<std::vector<int32_t>> file_pre_def_incs;
+    std::vector<uint8_t>              file_has_computed_inc;
     std::unordered_map<std::string, int32_t> path_to_id;
     std::unordered_set<std::string> missing_paths;
     std::unordered_map<std::string, int32_t> angle_inc_cache;
@@ -497,8 +499,9 @@ struct HostVfsBuilder {
     // ============================================================
     // Fast Single-Pass AVX2 Scanner: '\r' -> ' ' AND extract #include/#define
     // ============================================================
-    static void scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector<VfsIncReq>& reqs) {
+    static void scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector<VfsIncReq>& reqs, bool& has_computed_inc) {
         reqs.clear();
+        has_computed_inc = false;
         char* const base = buf;
         char* const end = buf + rd;
         bool seen_def = false;
@@ -548,7 +551,7 @@ struct HostVfsBuilder {
             if (p >= le) return;
             char open_ch = *p;
             char close_ch = (open_ch == '"') ? '"' : (open_ch == '<' ? '>' : 0);
-            if (!close_ch) return;
+            if (!close_ch) { has_computed_inc = true; return; }
             p++;
             const char* ns = p;
             const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
@@ -760,12 +763,14 @@ struct HostVfsBuilder {
         std::vector<VfsIncReq> incs;
         int32_t     inc_dir_id = -1;
         bool        ok = false;
+        bool        has_computed_inc = false;
 
         const char* bytes() const { return cached ? cached->data.data() : data.data(); }
         size_t      bytes_len() const { return cached ? cached->data.size() : data.size(); }
         uint32_t    raw_rd() const { return cached ? cached->rd_len : rd_len; }
         uint64_t    guard_hash() const { return cached ? cached->g_hash : g_hash; }
         const std::string& guard_name() const { return cached ? cached->g_name : g_name; }
+        bool        has_computed_inc_flag() const { return cached ? cached->has_computed_inc : has_computed_inc; }
     };
 
     RawFileBuf read_and_guard_file(
@@ -835,7 +840,8 @@ struct HostVfsBuilder {
         buf.data()[rd + 1] = '\0';
 
         std::vector<VfsIncReq> incs;
-        scan_cr_and_includes_avx2(buf.data(), rd, incs);
+        bool has_comp = false;
+        scan_cr_and_includes_avx2(buf.data(), rd, incs, has_comp);
 
         uint64_t g_hash = 0;
         std::string g_name;
@@ -855,6 +861,7 @@ struct HostVfsBuilder {
             cf->g_hash = g_hash;
             cf->g_name = std::move(g_name);
             cf->guard_checked = detect_guard;
+            cf->has_computed_inc = has_comp;
             cf->incs = std::move(incs);
             daemon_cache->put_file(np, cf);
             rf.cached = std::move(cf);
@@ -863,6 +870,7 @@ struct HostVfsBuilder {
             rf.rd_len = (uint32_t)rd;
             rf.g_hash = g_hash;
             rf.g_name = std::move(g_name);
+            rf.has_computed_inc = has_comp;
             rf.incs = std::move(incs);
         }
         rf.ok = true;
@@ -913,6 +921,7 @@ struct HostVfsBuilder {
         int32_t id = (int32_t)files.size();
         files.push_back(e);
 
+        bool has_comp = rf.has_computed_inc_flag();
         FilePayload pl;
         if (rf.cached) {
             pl.cached = std::move(rf.cached);
@@ -930,6 +939,7 @@ struct HostVfsBuilder {
 
         file_direct_incs.emplace_back();
         file_pre_def_incs.emplace_back();
+        file_has_computed_inc.push_back(has_comp ? 1 : 0);
         path_to_id[rf.np] = id;
         bfs.push(id);
         return id;
@@ -1016,6 +1026,7 @@ struct HostVfsBuilder {
 
         file_direct_incs.emplace_back();
         file_pre_def_incs.emplace_back();
+        file_has_computed_inc.push_back(0);
         path_to_id[vpath] = id;
         return id;
     }
@@ -1620,6 +1631,34 @@ struct HostVfsBuilder {
         return true;
     }
 
+    // Non-recursive sibling header scan used on directories containing computed `#include MACRO`.
+    // Deliberately avoids descending into subdirectories (e.g., include/trace/events/).
+    static bool scan_dir_siblings_posix(const std::string& dir, std::vector<std::string>& found, size_t limit = 256) {
+        DIR* d = ::opendir(dir.c_str());
+        if (!d) return false;
+        struct dirent* de;
+        while ((de = ::readdir(d)) != nullptr) {
+            const char* nm = de->d_name;
+            if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+            unsigned char dt = de->d_type;
+            if (dt == DT_DIR) continue;
+            size_t nl = strlen(nm);
+            bool match = (nl >= 2 && nm[nl-2] == '.' && nm[nl-1] == 'h') ||
+                         (nl >= 4 && memcmp(nm + nl - 4, ".inc", 4) == 0) ||
+                         (nl >= 4 && memcmp(nm + nl - 4, ".def", 4) == 0);
+            if (!match) continue;
+            std::string full = dir + "/" + nm;
+            if (dt == DT_UNKNOWN || dt == DT_LNK) {
+                struct stat st{};
+                if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            }
+            found.push_back(std::move(full));
+            if (found.size() > limit) { ::closedir(d); return false; }
+        }
+        ::closedir(d);
+        return true;
+    }
+
     void preload_project_headers(const std::vector<std::string>& dirs, int32_t base_inc_idx, std::queue<int32_t>& bfs) {
         size_t nd = dirs.size();
         if (nd == 0) return;
@@ -1697,6 +1736,9 @@ struct HostVfsBuilder {
         close_inc_dir_fds();
         cur_data_off = 0;
         payloads.clear();
+        file_direct_incs.clear();
+        file_pre_def_incs.clear();
+        file_has_computed_inc.clear();
 
         char cwdbuf[4096];
         if (::getcwd(cwdbuf, sizeof(cwdbuf))) cached_cwd = cwdbuf;
@@ -1841,6 +1883,7 @@ struct HostVfsBuilder {
         preload_list.push_back(inc_dirs[user_inc_dirs.size()]);
         preload_project_headers(preload_list, 0, bfs);
 
+        std::unordered_set<std::string> computed_preloaded_dirs;
         while (!bfs.empty()) {
             std::vector<int32_t> level;
             level.reserve(bfs.size());
@@ -1849,6 +1892,21 @@ struct HostVfsBuilder {
                 bfs.pop();
             }
             process_bfs_level(level, bfs);
+
+            std::vector<std::pair<std::string, int32_t>> sibling_batch;
+            for (int32_t fid : level) {
+                if (fid < 0 || (size_t)fid >= file_has_computed_inc.size() || file_has_computed_inc[fid] == 0) continue;
+                std::string dir(paths_buf.c_str() + files[fid].dir_off, files[fid].dir_len);
+                if (!computed_preloaded_dirs.insert(dir).second) continue;
+                std::vector<std::string> found;
+                found.reserve(64);
+                if (scan_dir_siblings_posix(dir, found, 256)) {
+                    for (auto& p : found) sibling_batch.emplace_back(std::move(p), -1);
+                }
+            }
+            if (!sibling_batch.empty()) {
+                load_files_parallel(sibling_batch, false, bfs);
+            }
         }
 
         close_inc_dir_fds();

@@ -256,6 +256,7 @@ enum TokKind : uint8_t {
     TK_BUILTIN_MEMMOVE,     // __builtin_memmove
     TK_BUILTIN_MEMCMP,      // __builtin_memcmp
     TK_BUILTIN_STRLEN,      // __builtin_strlen
+    TK_BUILTIN_STRCMP,      // __builtin_strcmp
     TK_BUILTIN_ADD_OVF,     // __builtin_add_overflow
     TK_BUILTIN_SUB_OVF,     // __builtin_sub_overflow
     TK_BUILTIN_MUL_OVF,     // __builtin_mul_overflow

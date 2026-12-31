@@ -103,6 +103,7 @@ struct X64Asm {
         }
     }
     __device__ __forceinline__ bool try_get_single_imm(uint32_t, int64_t&) const { return false; }
+    __device__ __forceinline__ bool try_get_inlined_imm(uint32_t, uint32_t, int64_t&) const { return false; }
     __device__ __forceinline__ bool try_pop_rax_load(uint32_t) { return false; }
     __device__ __forceinline__ void add_reloc(uint32_t off, uint32_t target_id, int32_t addend, uint8_t type, uint8_t tkind) {
         if (num_relocs < max_relocs) {

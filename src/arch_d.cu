@@ -64,7 +64,22 @@ __global__ void k_compact_and_seed_d(
     uint32_t* dst_u32 = (uint32_t*)(d_flat_jobs + dst_base);
     for (uint32_t w = tid; w < total_u32; w += 256u) dst_u32[w] = src_u32[w];
 
-    // 3. Populate sym_to_job + warp-aggregated BFS root push!
+    // 3a. Record the largest gidx per sym_id so a later real definition supersedes an earlier extern inline
+    for (uint32_t i = tid; i < cnt; i += 256u) {
+        uint32_t sym_id = __ldg(&src[i].sym_id);
+        uint32_t gidx = dst_base + i;
+        if (sym_id < nsyms) {
+            uint32_t old = my_s2j[sym_id];
+            while (old == UINT32_MAX || old < gidx) {
+                uint32_t prev = atomicCAS(&my_s2j[sym_id], old, gidx);
+                if (prev == old) break;
+                old = prev;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 3b. Drop superseded jobs and perform warp-aggregated BFS root push!
     for (uint32_t base = 0u; base < cnt; base += 256u) {
         uint32_t i = base + tid;
         bool alive = false;
@@ -72,12 +87,17 @@ __global__ void k_compact_and_seed_d(
         if (i < cnt) {
             uint32_t sym_id = __ldg(&src[i].sym_id);
             uint32_t fflags = __ldg(&src[i].func_flags);
-            if (sym_id < nsyms) my_s2j[sym_id] = gidx;
-            alive = ((fflags & 1u) == 0u);
-            if (!alive && sym_id < nsyms) {
-                alive = (__ldg(&env.syms[sym_id].is_referenced) != 0);
+            if (sym_id < nsyms && my_s2j[sym_id] != gidx) {
+                alive = false;
+                d_job_alive[gidx] = 0u;
+                d_flat_jobs[gidx].sym_id = UINT32_MAX;
+            } else {
+                alive = ((fflags & 1u) == 0u);
+                if (!alive && sym_id < nsyms) {
+                    alive = (__ldg(&env.syms[sym_id].is_referenced) != 0);
+                }
+                d_job_alive[gidx] = alive ? 1u : 0u;
             }
-            d_job_alive[gidx] = alive ? 1u : 0u;
         }
         uint32_t mask = __ballot_sync(0xFFFFFFFFu, alive);
         if (mask != 0u) {
@@ -119,6 +139,11 @@ __global__ void k_tag_pch_env_offsets(
     auto tag = [](uint32_t& off, uint32_t len) {
         if (len > 0 && !(off & 0x80000000u)) off |= 0x40000000u;
     };
+    uint32_t nt = (env.num_types <= env.max_types) ? env.num_types : env.max_types;
+    for (uint32_t i = tid; i < nt; i += bsz) {
+        uint8_t tk = env.types[i].kind;
+        if (tk == TY_STRUCT || tk == TY_UNION) env.types[i].base = 0u;
+    }
     uint32_t ns = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
     for (uint32_t i = tid; i < ns; i += bsz) {
         tag(env.syms[i].name_off, env.syms[i].name_len);
@@ -1012,6 +1037,20 @@ __device__ __forceinline__ bool fast_atom_may_be_const(
                 p--;
                 continue;
             }
+            if (sk == SYM_FUNC && h == decl_fnv1a_cstr("ERR_PTR") && ln == 7u &&
+                dev_streq_cstr(f_src + __ldg(f_off + p), 7u, "ERR_PTR") &&
+                p + 1 < e && __ldg(f_kind + p + 1) == TK_LPAREN) {
+                int d = 1; uint32_t q = p + 2u;
+                while (q < e && d > 0) {
+                    uint8_t ak = __ldg(f_kind + q);
+                    if (ak == TK_LPAREN) d++; else if (ak == TK_RPAREN) d--;
+                    q++;
+                }
+                if (d == 0 && fast_atom_may_be_const(f_kind, f_off, f_len, f_val, f_src, wave_src, env, p + 2u, q - 1u, false)) {
+                    p = q - 1u;
+                    continue;
+                }
+            }
             return false;
         } else if (tk == TK_SIZEOF || tk == TK_ALIGNOF || tk == TK_BUILTIN_OFFSETOF ||
                    tk == TK_BUILTIN_TYPES_COMPAT || tk == TK_BUILTIN_CONSTANT_P) {
@@ -1262,6 +1301,48 @@ __global__ void k_classify_trivial(
         }
     }
 
+    // 1b. Small static inline helpers containing `switch` + impossible-state bug/invalid canary
+    // (e.g. Linux `__scoped_seqlock_next`) -> inline & prune out-of-line copy unless address-taken!
+    if (is_si && tlen <= 512u && decl_tid < env.max_types &&
+        env.types[decl_tid].kind == TY_FUNC && !env.types[decl_tid].is_variadic &&
+        !ty_is_agg(env.types[env.types[decl_tid].base])) {
+        auto has_sub = [](const char* s, uint32_t n, const char* sub, uint32_t m) -> bool {
+            if (m > n) return false;
+            for (uint32_t i = 0; i + m <= n; i++) {
+                bool ok = true;
+                for (uint32_t j = 0; j < m; j++) { if (s[i + j] != sub[j]) { ok = false; break; } }
+                if (ok) return true;
+            }
+            return false;
+        };
+        uint64_t self_h = env.syms[sid].name_hash;
+        bool has_sw = false, has_canary = false, bad_cf = false;
+        for (uint32_t bp = body_s; bp <= body_e; bp++) {
+            uint8_t bk = __ldg(f_kind + bp);
+            if (bk == TK_SWITCH) has_sw = true;
+            else if (bk == TK_GOTO || bk == TK_FOR || bk == TK_STATIC) {
+                bad_cf = true; break;
+            } else if (bk == TK_IDENT) {
+                if (__ldg(f_val + bp) == self_h) { bad_cf = true; break; }
+                if (bp + 1u <= body_e && __ldg(f_kind + bp + 1u) == TK_LPAREN) {
+                    uint32_t nl = __ldg(f_len + bp);
+                    const char* nm = f_src + __ldg(f_off + bp);
+                    if (has_sub(nm, nl, "_bug", 4) || has_sub(nm, nl, "invalid", 7) ||
+                        has_sub(nm, nl, "BUG", 3) || has_sub(nm, nl, "assert", 6)) {
+                        has_canary = true;
+                    }
+                }
+            }
+        }
+        if (has_sw && has_canary && !bad_cf) {
+            env.syms[sid].is_inline_asm = 1;
+            env.syms[sid].body_start = body_s | pch_body_bit;
+            env.syms[sid].body_end   = body_e;
+            fj.func_flags |= 2u;
+            return;
+        }
+    }
+
     // 2. Trivial `is_inline_asm == 2`: `{ return INT / -INT / ~INT / !INT / ENUMVAL / (void*)0; }`
     if (tlen >= 4u && tlen <= 16u && __ldg(f_kind + body_s) == TK_LBRACE &&
         __ldg(f_kind + body_s + 1) == TK_RETURN && __ldg(f_kind + body_e - 1) == TK_SEMI) {
@@ -1323,12 +1404,80 @@ __global__ void k_classify_trivial(
 struct PchClsMemo {
     uint32_t key_bs;   // fj.body_start + 1u (0 = empty)
     uint32_t key_be;   // fj.body_end
-    uint32_t res_kind; // 0 = non-const, 2 = is_inline_asm == 2
+    uint32_t res_kind; // 0 = non-const, 2 = is_inline_asm == 2, 3 = is_inline_asm == 3
     uint32_t val_lo;
     uint32_t val_hi;
     uint32_t pad;
 };
 static constexpr uint32_t PCH_CLS_MEMO_CAP = 16384u;
+
+__device__ __inline__ uint32_t cls_skip_prefix_decls(const uint8_t* f_kind, uint32_t start, uint32_t body_e) {
+    uint32_t p = start;
+    for (int d = 0; d < 4 && p < body_e; d++) {
+        uint8_t k0 = __ldg(f_kind + p);
+        if (k0 == TK_IF || k0 == TK_RETURN || k0 == TK_RBRACE) break;
+        bool ok = true;
+        uint32_t sp = UINT32_MAX;
+        uint32_t lim = (p + 32u < body_e) ? (p + 32u) : body_e;
+        for (uint32_t q = p; q < lim; q++) {
+            uint8_t tk = __ldg(f_kind + q);
+            if (tk == TK_SEMI) { sp = q; break; }
+            if (tk == TK_IF || tk == TK_FOR || tk == TK_WHILE || tk == TK_DO ||
+                tk == TK_SWITCH || tk == TK_GOTO || tk == TK_RETURN || tk == TK_ASM ||
+                tk == TK_INC || tk == TK_DEC || tk == TK_LBRACE || tk == TK_RBRACE ||
+                (tk == TK_IDENT && q + 1u < lim && __ldg(f_kind + q + 1u) == TK_LPAREN)) {
+                ok = false; break;
+            }
+        }
+        if (!ok || sp == UINT32_MAX) break;
+        p = sp + 1u;
+    }
+    return p;
+}
+
+__device__ __inline__ bool cls_match_void_if_only(
+    const uint8_t* f_kind, const uint32_t* f_match,
+    uint32_t p_if, uint32_t body_e, uint32_t& out_lp, uint32_t& out_rp)
+{
+    if (p_if + 3u >= body_e || __ldg(f_kind + p_if) != TK_IF || __ldg(f_kind + p_if + 1u) != TK_LPAREN) return false;
+    uint32_t lp = p_if + 1u;
+    uint32_t rp = f_match ? __ldg(f_match + lp) : UINT32_MAX;
+    if (rp == UINT32_MAX || rp >= body_e) {
+        int pd = 1; uint32_t q = lp + 1u;
+        while (q < body_e && pd > 0) {
+            uint8_t k = __ldg(f_kind + q);
+            if (k == TK_LPAREN) pd++; else if (k == TK_RPAREN) { pd--; if (pd == 0) { rp = q; break; } }
+            q++;
+        }
+    }
+    if (rp == UINT32_MAX || rp <= lp + 1u || rp + 1u >= body_e) return false;
+    uint32_t s0 = rp + 1u;
+    if (__ldg(f_kind + s0) == TK_LBRACE) {
+        int bd = 1; uint32_t q = s0 + 1u;
+        while (q < body_e && bd > 0) {
+            uint8_t k = __ldg(f_kind + q);
+            if (k == TK_LBRACE) bd++; else if (k == TK_RBRACE) bd--;
+            q++;
+        }
+        if (bd != 0 || q != body_e) return false;
+    } else {
+        int pd = 0, bd = 0, sd = 0; uint32_t q = s0;
+        while (q < body_e) {
+            uint8_t k = __ldg(f_kind + q);
+            if (k == TK_LPAREN) pd++; else if (k == TK_RPAREN) pd--;
+            else if (k == TK_LBRACE) bd++; else if (k == TK_RBRACE) bd--;
+            else if (k == TK_LBRACK) sd++; else if (k == TK_RBRACK) sd--;
+            else if (pd == 0 && bd == 0 && sd == 0) {
+                if (k == TK_IF || k == TK_ELSE) return false;
+                if (k == TK_SEMI) break;
+            }
+            q++;
+        }
+        if (q + 1u != body_e || __ldg(f_kind + q) != TK_SEMI) return false;
+    }
+    out_lp = lp; out_rp = rp;
+    return true;
+}
 
 // Stage A2 (ZERO STACK): strictly filters directly-called `bfs_alive` using `fast_may_be_const_range`
 // AND deduplicates identical PCH functions (`FJ_IN_PCH_TS`) across all TUs so each PCH helper is
@@ -1373,9 +1522,10 @@ __global__ void k_classify_filter(
     uint32_t tlen   = fj.tok_len;
     if (tlen < 4u || __ldg(f_kind + body_s) != TK_LBRACE) return;
 
-    uint8_t k1 = __ldg(f_kind + body_s + 1);
-    bool is_ret_cand = (tlen <= 4096u && k1 == TK_RETURN && __ldg(f_kind + body_e - 1) == TK_SEMI);
-    bool is_if_cand  = (!is_ret_cand && k1 == TK_IF && body_s + 2 < body_e && __ldg(f_kind + body_s + 2) == TK_LPAREN);
+    uint32_t stmt0 = cls_skip_prefix_decls(f_kind, body_s + 1u, body_e);
+    uint8_t k1 = (stmt0 < body_e) ? __ldg(f_kind + stmt0) : 0u;
+    bool is_ret_cand = (tlen <= 4096u && stmt0 == body_s + 1u && k1 == TK_RETURN && __ldg(f_kind + body_e - 1) == TK_SEMI);
+    bool is_if_cand  = (!is_ret_cand && k1 == TK_IF && stmt0 + 2u < body_e && __ldg(f_kind + stmt0 + 1u) == TK_LPAREN);
     if (!is_ret_cand && !is_if_cand) return;
 
     // Deduplicate identical PCH functions BEFORE running fast_may_be_const_range (400x less filter work!)
@@ -1408,26 +1558,38 @@ __global__ void k_classify_filter(
 
     bool accept = false;
     if (is_ret_cand) {
-        uint32_t rs = body_s + 2, re = body_e - 1;
+        uint32_t rs = stmt0 + 1u, re = body_e - 1;
         if (!pass1_only_calls_inline2 ||
             range_calls_any_inline2(f_kind, f_off, f_len, f_val, f_src, ts.d_src, env, rs, re)) {
             accept = fast_may_be_const_range(f_kind, f_off, f_len, f_val, f_src, ts.d_src, env, rs, re);
         }
     } else {
-        uint32_t lp = body_s + 2, rp = 0u;
-        int pd = 1; uint32_t q = lp + 1;
+        uint32_t lp = stmt0 + 1u, rp = 0u;
+        int pd = 1; uint32_t q = lp + 1u;
         while (q < body_e && pd > 0) {
             uint8_t k = __ldg(f_kind + q);
             if (k == TK_LPAREN) pd++; else if (k == TK_RPAREN) { pd--; if (pd == 0) { rp = q; break; } }
             q++;
         }
-        if (rp > lp + 1 && rp + 3 < body_e && __ldg(f_kind + rp + 1) == TK_RETURN) {
-            uint32_t sp = rp + 2;
+        if (rp > lp + 1u && rp + 3u < body_e && __ldg(f_kind + rp + 1u) == TK_RETURN) {
+            uint32_t sp = rp + 2u;
             while (sp < body_e && __ldg(f_kind + sp) != TK_SEMI) sp++;
-            if (sp < body_e && sp > rp + 2 && sp - (rp + 2) <= 256u) {
+            if (sp < body_e && sp > rp + 2u && sp - (rp + 2u) <= 256u) {
                 if (!pass1_only_calls_inline2 ||
-                    range_calls_any_inline2(f_kind, f_off, f_len, f_val, f_src, ts.d_src, env, lp + 1, sp)) {
-                    accept = fast_may_be_const_range(f_kind, f_off, f_len, f_val, f_src, ts.d_src, env, lp + 1, rp);
+                    range_calls_any_inline2(f_kind, f_off, f_len, f_val, f_src, ts.d_src, env, lp + 1u, sp)) {
+                    accept = fast_may_be_const_range(f_kind, f_off, f_len, f_val, f_src, ts.d_src, env, lp + 1u, rp);
+                }
+            }
+        } else {
+            uint32_t vlp = 0u, vrp = 0u;
+            uint32_t ft = fj.type_id;
+            if (tlen <= 4096u && !(fj.func_flags & 32u) && ft < env.max_types &&
+                env.types[ft].kind == TY_FUNC && env.types[ft].base < env.max_types &&
+                env.types[env.types[ft].base].kind == TY_VOID &&
+                cls_match_void_if_only(f_kind, nullptr, stmt0, body_e, vlp, vrp)) {
+                if (!pass1_only_calls_inline2 ||
+                    range_calls_any_inline2(f_kind, f_off, f_len, f_val, f_src, ts.d_src, env, vlp + 1u, vrp)) {
+                    accept = fast_may_be_const_range(f_kind, f_off, f_len, f_val, f_src, ts.d_src, env, vlp + 1u, vrp);
                 }
             }
         }
@@ -1458,16 +1620,19 @@ __global__ void k_match_cand_parens(
     if (!match || bs >= be) return;
     // For huge `if (cond) return expr; ...` funcs (e.g. t=9606), only match through the end of the `if` condition + return stmt!
     uint32_t lim = be;
-    if (be - bs > 4096u && __ldg(kinds + bs + 1) == TK_IF && bs + 2 < be && __ldg(kinds + bs + 2) == TK_LPAREN) {
-        int pd = 1; uint32_t q = bs + 3;
-        while (q < be && pd > 0) {
-            uint8_t k = __ldg(kinds + q);
-            if (k == TK_LPAREN) pd++; else if (k == TK_RPAREN) pd--;
-            q++;
+    if (be - bs > 4096u) {
+        uint32_t s0 = cls_skip_prefix_decls(kinds, bs + 1u, be);
+        if (__ldg(kinds + s0) == TK_IF && s0 + 2u < be && __ldg(kinds + s0 + 1u) == TK_LPAREN) {
+            int pd = 1; uint32_t q = s0 + 2u;
+            while (q < be && pd > 0) {
+                uint8_t k = __ldg(kinds + q);
+                if (k == TK_LPAREN) pd++; else if (k == TK_RPAREN) pd--;
+                q++;
+            }
+            uint32_t sp = q;
+            while (sp < be && __ldg(kinds + sp) != TK_SEMI && sp - q < 260u) sp++;
+            if (sp < be) lim = sp;
         }
-        uint32_t sp = q;
-        while (sp < be && __ldg(kinds + sp) != TK_SEMI && sp - q < 260u) sp++;
-        if (sp < be) lim = sp;
     }
     uint32_t pstk[128], bstk[64];
     int psp = 0, bsp = 0;
@@ -1581,6 +1746,9 @@ __device__ __noinline__ int cand_try_fast_arith(
                     expect_val = false;
                 } else if (sk == SYM_TYPEDEF) {
                     return -1; // type cast -> fallback
+                } else if (sk == SYM_FUNC && __ldg(f_val + p) == decl_fnv1a_cstr("ERR_PTR") &&
+                           __ldg(f_len + p) == 7u && dev_streq_cstr(f_src + __ldg(f_off + p), 7u, "ERR_PTR")) {
+                    return -1; // defer ERR_PTR(const) to cand_fallback_const_eval -> ConstEval!
                 } else {
                     return 0; // non-const var/func!
                 }
@@ -1828,29 +1996,50 @@ __global__ void k_classify_const_eval(
         uint32_t tlen   = fj.tok_len;
 
         uint32_t rs = UINT32_MAX, re = UINT32_MAX;
-        if (tlen <= 4096u && __ldg(fts.d_kind + body_s + 1) == TK_RETURN && __ldg(fts.d_kind + body_e - 1) == TK_SEMI) {
-            rs = body_s + 2; re = body_e - 1;
-        } else if (__ldg(fts.d_kind + body_s + 1) == TK_IF && body_s + 2 < body_e && __ldg(fts.d_kind + body_s + 2) == TK_LPAREN) {
-            uint32_t lp = body_s + 2;
+        uint32_t void_cond_s = UINT32_MAX, void_cond_e = UINT32_MAX;
+        uint32_t stmt0 = cls_skip_prefix_decls(fts.d_kind, body_s + 1u, body_e);
+        if (tlen <= 4096u && stmt0 == body_s + 1u && __ldg(fts.d_kind + stmt0) == TK_RETURN && __ldg(fts.d_kind + body_e - 1) == TK_SEMI) {
+            rs = stmt0 + 1u; re = body_e - 1;
+        } else if (stmt0 + 2u < body_e && __ldg(fts.d_kind + stmt0) == TK_IF && __ldg(fts.d_kind + stmt0 + 1u) == TK_LPAREN) {
+            uint32_t lp = stmt0 + 1u;
             uint32_t rp = fts.d_match ? __ldg(fts.d_match + lp) : UINT32_MAX;
             if (rp == UINT32_MAX || rp >= body_e) {
-                int pd = 1; uint32_t q = lp + 1;
+                int pd = 1; uint32_t q = lp + 1u;
                 while (q < body_e && pd > 0) {
                     uint8_t k = __ldg(fts.d_kind + q);
                     if (k == TK_LPAREN) pd++; else if (k == TK_RPAREN) { pd--; if (pd == 0) { rp = q; break; } }
                     q++;
                 }
             }
-            if (rp != UINT32_MAX && rp > lp + 1 && rp + 3 < body_e && __ldg(fts.d_kind + rp + 1) == TK_RETURN) {
+            if (rp != UINT32_MAX && rp > lp + 1u && rp + 3u < body_e && __ldg(fts.d_kind + rp + 1u) == TK_RETURN) {
                 int64_t cond_v = 0;
-                if (eval_const_cand_range(fts, ts.d_src, env, lp + 1, rp, 0, cond_v) && cond_v != 0) {
-                    uint32_t sp = rp + 2;
+                if (eval_const_cand_range(fts, ts.d_src, env, lp + 1u, rp, 0, cond_v) && cond_v != 0) {
+                    uint32_t sp = rp + 2u;
                     while (sp < body_e && __ldg(fts.d_kind + sp) != TK_SEMI) sp++;
-                    if (sp < body_e && sp > rp + 2 && sp - (rp + 2) <= 256u) { rs = rp + 2; re = sp; }
+                    if (sp < body_e && sp > rp + 2u && sp - (rp + 2u) <= 256u) { rs = rp + 2u; re = sp; }
+                }
+            } else {
+                uint32_t vlp = 0u, vrp = 0u;
+                uint32_t ft = fj.type_id;
+                if (tlen <= 4096u && !(fj.func_flags & 32u) && ft < env.max_types &&
+                    env.types[ft].kind == TY_FUNC && env.types[ft].base < env.max_types &&
+                    env.types[env.types[ft].base].kind == TY_VOID &&
+                    cls_match_void_if_only(fts.d_kind, fts.d_match, stmt0, body_e, vlp, vrp)) {
+                    void_cond_s = vlp + 1u; void_cond_e = vrp;
                 }
             }
         }
-        if (rs != UINT32_MAX && rs < re) {
+        if (void_cond_s != UINT32_MAX && void_cond_s < void_cond_e) {
+            int64_t cond_v = 0;
+            if (eval_const_cand_range(fts, ts.d_src, env, void_cond_s, void_cond_e, 0, cond_v) && cond_v == 0) {
+                env.syms[sid].is_inline_asm = 3;
+                uint32_t slot = d_cand_slots[idx];
+                if (slot != UINT32_MAX && d_pch_memo) {
+                    d_pch_memo[slot].res_kind = 3u;
+                }
+                if (d_found_cnt) atomicAdd(d_found_cnt, 1u);
+            }
+        } else if (rs != UINT32_MAX && rs < re) {
             int64_t cv = 0;
             if (eval_const_cand_range(fts, ts.d_src, env, rs, re, 0, cv)) {
                 uint32_t vlo = (uint32_t)((uint64_t)cv & 0xFFFFFFFFULL);
@@ -1891,14 +2080,16 @@ __global__ void k_classify_scatter_pch(
     if (idx >= n_dups) return;
     uint32_t slot = d_pch_dup_slots[idx];
     const PchClsMemo& m = d_pch_memo[slot];
-    if (m.res_kind != 2u) return;
+    if (m.res_kind != 2u && m.res_kind != 3u) return;
     const FuncJob& fj = d_flat_raw[d_pch_dups[idx]];
     TuEnv& env = d_envs[fj.tu_id];
     uint32_t sid = fj.sym_id;
     if (sid < env.max_syms && env.syms[sid].is_inline_asm == 0) {
-        env.syms[sid].is_inline_asm = 2;
-        env.syms[sid].body_start    = m.val_lo;
-        env.syms[sid].body_end      = m.val_hi;
+        env.syms[sid].is_inline_asm = (uint8_t)m.res_kind;
+        if (m.res_kind == 2u) {
+            env.syms[sid].body_start = m.val_lo;
+            env.syms[sid].body_end   = m.val_hi;
+        }
     }
 }
 
@@ -1906,17 +2097,18 @@ __global__ void k_classify_scatter_pch(
 __global__ void k_classify_inline4(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
-    const FuncJob* __restrict__ d_flat_raw,
+    FuncJob* __restrict__ d_flat_raw,
     const uint32_t* __restrict__ d_bfs_queue,
     const uint32_t* __restrict__ d_job_alive,
     uint32_t bfs_alive,
-    TuEnv* __restrict__ d_envs)
+    TuEnv* __restrict__ d_envs,
+    uint32_t pass_idx = 0u)
 {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= bfs_alive) return;
     uint32_t jid = d_bfs_queue[idx];
     if ((d_job_alive[jid] & 4u) == 0u) return; // NEVER directly called!
-    const FuncJob& fj = d_flat_raw[jid];
+    FuncJob& fj = d_flat_raw[jid];
     if (!(fj.func_flags & 128u)) return;
     uint32_t tlen = fj.tok_len;
     if (tlen > 1024u) return;
@@ -1948,7 +2140,9 @@ __global__ void k_classify_inline4(
     uint32_t body_e = fj.body_end;
     uint64_t self_h = env.syms[sid].name_hash;
     uint32_t if_param_mask = 0u;
-    bool needs_inline4 = false; // ONLY inline as i4 when body actually has asm / i1 call / guard!
+    bool needs_inline4 = false; // ONLY inline as i4 when body actually has asm / i1 call / guard / const-ret!
+    bool has_const_ret = false;
+    bool calls_i1_with_param = false;
 
     auto has_sub = [](const char* s, uint32_t n, const char* sub, uint32_t m) -> bool {
         if (m > n) return false;
@@ -1977,6 +2171,15 @@ __global__ void k_classify_inline4(
                 }
                 q++;
             }
+        } else if (bk == TK_RETURN && bp + 2u <= body_e && __ldg(f_kind + bp + 2u) == TK_SEMI) {
+            uint8_t rk = __ldg(f_kind + bp + 1u);
+            if (rk == TK_INT || rk == TK_CHAR) {
+                has_const_ret = true;
+            } else if (rk == TK_IDENT) {
+                int32_t rsid = tu_find_sym_ro(env, ts.d_src, env.sym_hash, __ldg(f_val + bp + 1u),
+                                              f_src + __ldg(f_off + bp + 1u), __ldg(f_len + bp + 1u));
+                if (rsid >= 0 && __ldg(&env.syms[rsid].kind) == SYM_ENUMVAL) has_const_ret = true;
+            }
         } else if (bk == TK_ASM) {
             needs_inline4 = true;
         } else if (bk == TK_GOTO || bk == TK_STATIC || bk == TK_SWITCH ||
@@ -1985,24 +2188,67 @@ __global__ void k_classify_inline4(
         } else if (bk == TK_IDENT) {
             uint64_t bh = __ldg(f_val + bp);
             if (bh == self_h) return;
-            // For `static inline`, only inline as i4 if it calls an i1 asm helper or a compiletime-assert/bug/overflow/ia32 guard!
-            if (!needs_inline4 && bp + 1u <= body_e && __ldg(f_kind + bp + 1u) == TK_LPAREN) {
+            // For `static inline`, only inline as i4 if it calls an i1/i4 helper or a compiletime-assert/bug/overflow/ia32 guard!
+            if (bp + 1u <= body_e && __ldg(f_kind + bp + 1u) == TK_LPAREN) {
                 uint32_t nl = __ldg(f_len + bp);
                 const char* nm = f_src + __ldg(f_off + bp);
-                if (has_sub(nm, nl, "assert", 6) || has_sub(nm, nl, "BUG", 3) ||
-                    has_sub(nm, nl, "bad_", 4) || has_sub(nm, nl, "overflow", 8) ||
-                    has_sub(nm, nl, "panic", 5) || has_sub(nm, nl, "ia32", 4) ||
-                    has_sub(nm, nl, "compat", 6) || has_sub(nm, nl, "fortify", 7) ||
-                    has_sub(nm, nl, "invalid", 7) || has_sub(nm, nl, "unsup", 5) ||
-                    has_sub(nm, nl, "fxsr", 4) || has_sub(nm, nl, "xstate", 6) ||
-                    has_sub(nm, nl, "32bit", 5)) {
+                if (!needs_inline4 &&
+                    (has_sub(nm, nl, "assert", 6) || has_sub(nm, nl, "BUG", 3) ||
+                     has_sub(nm, nl, "bad_", 4) || has_sub(nm, nl, "overflow", 8) ||
+                     has_sub(nm, nl, "panic", 5) || has_sub(nm, nl, "ia32", 4) ||
+                     has_sub(nm, nl, "compat", 6) || has_sub(nm, nl, "fortify", 7) ||
+                     has_sub(nm, nl, "invalid", 7) || has_sub(nm, nl, "unsup", 5) ||
+                     has_sub(nm, nl, "fxsr", 4) || has_sub(nm, nl, "xstate", 6) ||
+                     has_sub(nm, nl, "32bit", 5))) {
                     needs_inline4 = true;
                 } else {
-                    int32_t csid = tu_find_sym_ro(env, f_src, env.sym_hash, bh, nm, nl);
-                    if (csid >= 0 && env.syms[csid].is_inline_asm == 1) needs_inline4 = true;
+                    int32_t csid = tu_find_sym_ro(env, ts.d_src, env.sym_hash, bh, nm, nl);
+                    if (csid >= 0 && env.syms[csid].is_inline_asm == 1) {
+                        needs_inline4 = true;
+                        if ((fj.func_flags & 1u) != 0u && tlen <= 128u) {
+                            int pd = 1; uint32_t q = bp + 2u;
+                            while (q <= body_e && pd > 0) {
+                                uint8_t qk = __ldg(f_kind + q);
+                                if (qk == TK_LPAREN) pd++;
+                                else if (qk == TK_RPAREN) pd--;
+                                else if (qk == TK_IDENT) {
+                                    uint64_t qh = __ldg(f_val + q);
+                                    for (uint32_t pi = 0; pi < np; pi++) {
+                                        if (phash[pi] != 0 && qh == phash[pi]) { calls_i1_with_param = true; break; }
+                                    }
+                                }
+                                q++;
+                            }
+                        }
+                    } else if (pass_idx == 1u && csid >= 0 && env.syms[csid].is_inline_asm == 4 && tlen <= 64u) {
+                        int pd = 1; uint32_t q = bp + 2u;
+                        while (q <= body_e && pd > 0) {
+                            uint8_t qk = __ldg(f_kind + q);
+                            if (qk == TK_LPAREN) pd++;
+                            else if (qk == TK_RPAREN) pd--;
+                            else if (qk == TK_IDENT) {
+                                uint64_t qh = __ldg(f_val + q);
+                                for (uint32_t pi = 0; pi < np; pi++) {
+                                    if (phash[pi] != 0 && qh == phash[pi]) { if_param_mask |= (1u << pi); break; }
+                                }
+                            }
+                            q++;
+                        }
+                        needs_inline4 = true;
+                    }
                 }
             }
         }
+    }
+    if (!needs_inline4 && (fj.func_flags & 1u) != 0u && tlen <= 384u && has_const_ret) {
+        needs_inline4 = true;
+    }
+    if (calls_i1_with_param && (fj.func_flags & 1u) != 0u && tlen <= 128u) {
+        env.syms[sid].is_inline_asm = 1;
+        env.syms[sid].body_start = body_s | pch_body_bit;
+        env.syms[sid].body_end   = body_e;
+        fj.func_flags |= 2u;
+        return;
     }
     if (if_param_mask != 0u && needs_inline4) {
         env.syms[sid].is_inline_asm = 4;
@@ -2087,18 +2333,22 @@ __global__ void k_reach_expand_block(
             h   = __ldg(f_val + p);
             len = __ldg(f_len + p);
         } else if (tk == TK_BUILTIN_MEMCPY || tk == TK_BUILTIN_MEMSET ||
-                   tk == TK_BUILTIN_MEMMOVE || tk == TK_BUILTIN_MEMCMP || tk == TK_BUILTIN_STRLEN) {
+                   tk == TK_BUILTIN_MEMMOVE || tk == TK_BUILTIN_MEMCMP ||
+                   tk == TK_BUILTIN_STRLEN || tk == TK_BUILTIN_STRCMP) {
             // ParseIR lowers __builtin_mem*/str* via tu_find_sym("memcpy"/etc.) -> claim its deferred signature!
             static constexpr uint64_t H_MEMCPY  = decl_fnv1a_cstr("memcpy");
             static constexpr uint64_t H_MEMSET  = decl_fnv1a_cstr("memset");
             static constexpr uint64_t H_MEMMOVE = decl_fnv1a_cstr("memmove");
             static constexpr uint64_t H_MEMCMP  = decl_fnv1a_cstr("memcmp");
             static constexpr uint64_t H_STRLEN  = decl_fnv1a_cstr("strlen");
+            static constexpr uint64_t H_STRCMP  = decl_fnv1a_cstr("strcmp");
             h     = (tk == TK_BUILTIN_MEMCPY) ? H_MEMCPY : (tk == TK_BUILTIN_MEMSET) ? H_MEMSET :
-                    (tk == TK_BUILTIN_MEMMOVE) ? H_MEMMOVE : (tk == TK_BUILTIN_MEMCMP) ? H_MEMCMP : H_STRLEN;
+                    (tk == TK_BUILTIN_MEMMOVE) ? H_MEMMOVE : (tk == TK_BUILTIN_MEMCMP) ? H_MEMCMP :
+                    (tk == TK_BUILTIN_STRLEN) ? H_STRLEN : H_STRCMP;
             len   = (tk == TK_BUILTIN_MEMMOVE) ? 7u : 6u;
             tname = (tk == TK_BUILTIN_MEMCPY) ? "memcpy" : (tk == TK_BUILTIN_MEMSET) ? "memset" :
-                    (tk == TK_BUILTIN_MEMMOVE) ? "memmove" : (tk == TK_BUILTIN_MEMCMP) ? "memcmp" : "strlen";
+                    (tk == TK_BUILTIN_MEMMOVE) ? "memmove" : (tk == TK_BUILTIN_MEMCMP) ? "memcmp" :
+                    (tk == TK_BUILTIN_STRLEN) ? "strlen" : "strcmp";
             is_builtin_fn = true;
         } else {
             continue;
@@ -2174,6 +2424,7 @@ __global__ void k_reach_prune_and_count(
         uint32_t jid = rs + i;
         uint32_t alive = d_job_alive[jid];
         uint32_t sid = d_flat_raw[jid].sym_id;
+        if (sid >= env.max_syms) continue;
         if (alive & 1u) {
             bool is_inline_only = ((d_flat_raw[jid].func_flags & 2u) != 0) && (env.syms[sid].is_referenced == 0);
             if (!is_inline_only) {
@@ -2615,12 +2866,9 @@ __global__ void k_icf_resolve_dups(
     if (!(fj.func_flags & 512u)) return;
     uint32_t cid = d_icf_canon[jid];
     uint8_t ok = (cid < total_funcs) ? d_icf_ok[cid] : 0u;
-    if (ok == 1u) {
-        d_meta[jid] = d_meta[cid];
-        return;
-    }
-    if (ok == 2u) {
-        // Verify every post-PCH sym_id referenced by canonical IR resolves with matching linkage in dup TU!
+    if (ok == 1u || ok == 2u) {
+        // Verify every sym_id referenced by canonical IR is live/defined (not pruned!) in dup TU,
+        // and for post-PCH syms resolves with matching linkage!
         const TuEnv& dup_env = d_envs[fj.tu_id];
         const TuEnv& can_env = d_envs[d_jobs[cid].tu_id];
         int32_t pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[fj.tu_id] : -1;
@@ -2634,16 +2882,16 @@ __global__ void k_icf_resolve_dups(
             if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 uint32_t csid = (uint32_t)o.imm;
-                if (csid >= pch_ns) {
-                    int32_t dsid = icf_remap_sym(can_env, dup_env, d_src, csid);
-                    if (dsid < 0) { all_ok = false; break; }
-                    if (!is_kern && o.op != IR_CALL_SYM) {
-                        const SymRec& csr = can_env.syms[csid];
-                        const SymRec& dsr = dup_env.syms[dsid];
-                        bool c_loc = (csr.linkage == LINK_STATIC || (csr.is_defined && csr.section != SEC_UNDEF));
-                        bool d_loc = (dsr.linkage == LINK_STATIC || (dsr.is_defined && dsr.section != SEC_UNDEF));
-                        if (c_loc != d_loc) { all_ok = false; break; }
-                    }
+                int32_t dsid = (csid < pch_ns) ? (int32_t)csid : icf_remap_sym(can_env, dup_env, d_src, csid);
+                if (dsid < 0 || (uint32_t)dsid >= dup_env.num_syms) { all_ok = false; break; }
+                const SymRec& dsr = dup_env.syms[dsid];
+                if (dsr.linkage == LINK_LOCAL && !dsr.is_defined) { all_ok = false; break; }
+                if (o.op == IR_CALL_SYM && dsr.is_inline_asm >= 1u && dsr.is_inline_asm <= 3u) { all_ok = false; break; }
+                if (csid >= pch_ns && !is_kern && o.op != IR_CALL_SYM) {
+                    const SymRec& csr = can_env.syms[csid];
+                    bool c_loc = (csr.linkage == LINK_STATIC || (csr.is_defined && csr.section != SEC_UNDEF));
+                    bool d_loc = (dsr.linkage == LINK_STATIC || (dsr.is_defined && dsr.section != SEC_UNDEF));
+                    if (c_loc != d_loc) { all_ok = false; break; }
                 }
             }
         }
@@ -5146,9 +5394,9 @@ void gpu_build_multi_pch(
     k_arch_d_decl_deferred_structs<<<p_struct_w, 1>>>(
         out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, d_next + 16,
         (TuEnv*)out_pch.d_pch_envs, d_dscr);
-    for (uint32_t lp = 0; lp < 10u; lp++) {
+    for (uint32_t lp = 0; lp < 16u; lp++) {
         k_arch_d_layout_deferred_structs<<<sm_cnt_p * 2u, 128>>>(
-            d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs, lp + 2u, (lp == 9u) ? 1u : 0u);
+            d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs, lp + 2u, (lp == 15u) ? 1u : 0u);
     }
     if (tr_p) CUDA_CHECK(cudaEventRecord(pe2));
     k_arch_d_decl_deferred_funcs<<<sm_cnt_p * 16u, 32>>>(
@@ -5232,18 +5480,18 @@ void gpu_run_backend_arch_d(
     if (use_pch) pch_ts = pch->pch_ts;
 
     uint32_t avg_tok = ts.total_tokens / (num_tus ? num_tus : 1);
-    bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.total_tokens > 200000);
+    bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || ((compile_flags & CF_KERNEL_MODEL) != 0) || (num_tus <= 8 && ts.total_tokens > 200000);
     bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
     bool wide_heavy = heavy_tu && (num_tus >= 200);
     const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
+    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 65536 : (heavy_tu ? 98304 : 16384));
+    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 65536 : (heavy_tu ? 98304 : 16384));
     const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
     const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024));
-    const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024));
+    const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : ((compile_flags & CF_KERNEL_MODEL) ? (4 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
     const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (heavy_tu ? 16384 : 4096);
     const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
-    const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024);
+    const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (1536 * 1024) : (16 * 1024);
     const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096);
 
     TypeRec*      d_all_types   = P.types.ensure<TypeRec>((size_t)num_tus * MAX_TYPES_TU);
@@ -5442,15 +5690,15 @@ void gpu_run_backend_arch_d(
         uint32_t* d_pin = d_pend_a;
         uint32_t* d_pout = d_pend_b;
         uint32_t* d_pcnt = d_bumps + 21;
-        for (uint32_t lp = 1u; lp < 10u && h_pend > 0u; lp++) {
+        for (uint32_t lp = 1u; lp < 16u && h_pend > 0u; lp++) {
             layout_passes++;
             CUDA_CHECK(cudaMemsetAsync(d_pcnt, 0, sizeof(uint32_t)));
             uint32_t lg = (h_pend + 127u) / 128u;
             if (lg > sm_cnt * 4u) lg = sm_cnt * 4u;
             k_arch_d_layout_deferred_structs_list<<<lg, 128>>>(
-                d_def_structs, d_pin, h_pend, max_def_structs, d_envs, lp + 2u, (lp == 9u) ? 1u : 0u,
-                (lp == 9u) ? nullptr : d_pout, (lp == 9u) ? nullptr : d_pcnt);
-            if (lp == 9u) break;
+                d_def_structs, d_pin, h_pend, max_def_structs, d_envs, lp + 2u, (lp == 15u) ? 1u : 0u,
+                (lp == 15u) ? nullptr : d_pout, (lp == 15u) ? nullptr : d_pcnt);
+            if (lp == 15u) break;
             CUDA_CHECK(cudaMemcpy(&h_pend, d_pcnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             if (h_pend > max_def_structs) h_pend = max_def_structs;
             std::swap(d_pin, d_pout);
@@ -5682,7 +5930,9 @@ void gpu_run_backend_arch_d(
             if (tr) CUDA_CHECK(cudaEventRecord(se_c2));
             if (compile_flags & CF_KERNEL_MODEL) {
                 k_classify_inline4<<<bg, 128>>>(
-                    ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs);
+                    ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, 0u);
+                k_classify_inline4<<<bg, 128>>>(
+                    ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, 1u);
             }
         } else if (tr) {
             CUDA_CHECK(cudaEventRecord(se_c1));

@@ -643,7 +643,7 @@ static inline bool merge_elf64_objs(
             shdrs[s].sh_offset = pad_to(al);
             shdrs[s].sh_size = ms.total_data_size();
             if (ms.a_len) append_raw(ms.a_ptr, ms.a_len);
-            if (ms.b_pad) out.resize(out.size() + ms.b_pad, 0);
+            if (ms.b_pad) out.resize(out.size() + ms.b_pad, (ms.sh_flags & M_SHF_EXECINSTR) ? 0x90 : 0x00);
             if (ms.b_len) append_raw(ms.b_ptr, ms.b_len);
         }
     }

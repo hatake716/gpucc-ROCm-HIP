@@ -338,6 +338,7 @@ static __global__ void k_elf_layout_tus(
                     // Hybrid GPU-ELF + Mini-GAS: Mini-GAS defines this FJ_HAS_ASM function!
                     env.syms[sym_id].is_defined = 0;
                     env.syms[sym_id].section = SEC_UNDEF;
+                    env.syms[sym_id].sym_size = 0u;
                 } else {
                     clen = fj.code_len;
                     rcnt = fj.reloc_count;
@@ -374,6 +375,7 @@ static __global__ void k_elf_layout_tus(
                 SymRec& fs = env.syms[sym_id];
                 fs.val        = (int64_t)my_off;
                 fs.section    = SEC_TEXT;
+                fs.sym_size   = clen;
                 fs.is_defined = 1;
             }
             // Exact text_off = max_{active}(my_off + clen) (handles code_len==0 bit-identically!)
@@ -425,6 +427,7 @@ static __global__ void k_elf_layout_tus(
                 SymRec& fs = env.syms[sym_id];
                 fs.val        = (int64_t)my_off;
                 fs.section    = fsec;
+                fs.sym_size   = s_fn_len[tid];
                 fs.is_defined = 1;
             }
             __syncthreads();
@@ -512,9 +515,11 @@ static __global__ void k_elf_layout_tus(
             if (tsid >= 0 && env.syms[tsid].is_defined) {
                 s.section    = env.syms[tsid].section;
                 s.val        = env.syms[tsid].val;
+                s.sym_size   = env.syms[tsid].sym_size;
                 s.is_defined = 1;
             } else {
                 s.is_defined = 0;
+                s.sym_size   = 0u;
                 s.section    = SEC_UNDEF;
             }
         }
@@ -553,6 +558,7 @@ static __global__ void k_elf_layout_tus(
             if (tsid >= 0 && env.syms[tsid].is_defined) {
                 s.section    = env.syms[tsid].section;
                 s.val        = env.syms[tsid].val;
+                s.sym_size   = env.syms[tsid].sym_size;
                 s.is_defined = 1;
             }
         }
@@ -802,6 +808,22 @@ static __global__ void k_elf_emit_tus(
     }
     __syncthreads();
 
+    // Fill executable sections with 0x90 (NOP) so inter-function / tail alignment never confuses objtool
+    for (uint32_t k = tid; k < eo.text_size; k += 256u) {
+        out[s_text_off + k] = 0x90u;
+    }
+    for (uint32_t c = 0u; c < nc; c++) {
+        const CustomSecRec& cs = env.custom_secs[c];
+        if (cs.is_exec && !cs.is_nobits) {
+            uint32_t csz  = cs.size;
+            uint32_t coff = s_csec_off[c];
+            for (uint32_t k = tid; k < csz; k += 256u) {
+                out[coff + k] = 0x90u;
+            }
+        }
+    }
+    __syncthreads();
+
     // 2. 256-Thread Parallel .symtab + .strtab + sym_map Construction (100% BIT-EXACT!)
     Elf64_Sym_Dev* esyms = (Elf64_Sym_Dev*)(out + s_symtab_off);
     char* strtab = (char*)(out + s_strtab_off);
@@ -871,8 +893,14 @@ static __global__ void k_elf_emit_tus(
                     else if (sec >= SEC_FIRST_CUSTOM && (uint32_t)(sec - SEC_FIRST_CUSTOM) < nc) shndx = sec;
                 }
                 uint64_t st_val = is_def ? (uint64_t)s.val : 0ULL;
-                uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
-                                  ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
+                uint64_t st_sz  = 0ULL;
+                if (is_def) {
+                    if (kind == SYM_FUNC) {
+                        st_sz = (uint64_t)__ldg(&s.sym_size);
+                    } else if (kind == SYM_VAR && s.type_id < env.num_types) {
+                        st_sz = (uint64_t)__ldg(&env.types[s.type_id].size);
+                    }
+                }
 
                 elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), 0u, shndx, st_val, st_sz);
             }

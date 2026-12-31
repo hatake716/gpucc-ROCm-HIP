@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on an NVIDIA GPU.</strong>
+  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on NVIDIA (CUDA) or AMD Radeon (ROCm / HIP) GPUs.</strong>
 </p>
 
 <p align="center">
@@ -11,11 +11,34 @@
 </p>
 
 <p align="center">
+  <a href="docs/rocm-hip.md">ROCm / HIP &amp; Ringo v4</a> &middot;
   <a href="docs/architecture.md">Architecture</a> &middot;
   <a href="docs/benchmarks.md">Benchmarks</a> &middot;
   <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
   <a href="docs/daemon.md">Daemon Mode</a>
 </p>
+
+---
+
+### AMD ROCm / HIP Port & Ringo v4 (`7.4.0-ringo4`) Verification
+
+This repository ports [`gpucc`](https://github.com/kklemon/gpucc) to **AMD ROCm / HIP** (tested on **Radeon RX 7800 XT / `gfx1101`**, RDNA3 Wave32, ROCm 7.2.4, via [`flake.nix`](flake.nix)) and validates it by compiling all **2,562 built-in C translation units** of the **Linux 7.4.0 Ringo v4 (`7.4.0-ringo4`)** kernel on GPU (`0` failures, `objtool` `fail=0`) and verifying bit-identical QEMU/KVM execution against the host's running CPU-compiled Ringo v4 kernel (`/run/booted-system/kernel`).
+
+```bash
+# Enter the ROCm 7.2.4 / HIP Nix devShell, build gpucc, and run test suites
+nix develop && make -j$(nproc) && make test
+
+# Run the Ringo v4 Linux 7.4.0 GPU build, link, and CPU-vs-GPU QEMU/KVM parity harness
+python3 scripts/test_ringo_v4.py --phase all
+```
+
+| Verification Metric | GPU (`RX 7800 XT` / `gpucc`) | CPU (`/run/booted-system/kernel`) |
+|---|---|---|
+| **Built-in C TUs Compiled on GPU** | **2,562 / 2,562** (`29.172 s` warm daemon across 137 groups) | — |
+| **Post-Link GPU `.o` Integrity** | **2,562 / 2,562 SHA256 untouched**, `vmlinux` + `bzImage` (`19,727,360 B`) | `bzImage` (`18,981,888 B`) |
+| **QEMU/KVM Runtime Parity** | `7.4.0-ringo4`, `NTSYNC=yes`, `SCHED_BORE=1`, `22` sysctls, `36` crypto, bit-identical `TMPFS`/`EXT4`/`WORKLOAD` SHA256, `0` faults | Exact bit-identical match (`all_passed: true`) |
+
+See [docs/rocm-hip.md](docs/rocm-hip.md) for Wave32 architecture details, Linux 7.4 compiler fixes, full benchmark breakdowns, and the intentional Kconfig mitigation delta (`MITIGATION_SRSO`/retpoline/IBT).
 
 ---
 
@@ -108,7 +131,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
 - **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
 - **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested; auto-detected by `Makefile`).
+- **GPU backends (HIP / ROCm & CUDA)**: Supports **AMD ROCm / HIP** Wave32 (`BACKEND=hip`, default; tested on RDNA3 `gfx1101`) via `src/gpu_compat.cuh` and **NVIDIA CUDA** (`BACKEND=cuda`, `sm_75`+ tested).
 
 ---
 
@@ -128,6 +151,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 
 ## Documentation
 
+- [docs/rocm-hip.md](docs/rocm-hip.md) — AMD ROCm / HIP Wave32 port, Linux 7.4 compiler fixes, and Ringo v4 verification
 - [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
 - [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
 - [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU

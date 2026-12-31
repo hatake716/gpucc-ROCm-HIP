@@ -130,6 +130,26 @@ struct X64IrRec {
         }
         return false;
     }
+    __device__ __forceinline__ bool try_get_inlined_imm(uint32_t start_pos, uint32_t end_pos, int64_t& out_val) const {
+        if (overflow || start_pos >= end_pos || end_pos > cap) return false;
+        uint32_t n = end_pos - start_pos;
+        if (n > 1u && ops[end_pos - 1u].op == IR_JMP && ops[end_pos - 1u].imm == end_pos) n--;
+        if (n == 0u) return false;
+        const IrOp& o0 = ops[start_pos];
+        if ((o0.op != IR_MOV_RI64 && o0.op != IR_MOV_RI32) || o0.r1 != RAX) return false;
+        int64_t cv = (int64_t)o0.imm;
+        if (n == 1u) {
+            out_val = cv;
+            return true;
+        }
+        if (n == 3u && ops[start_pos + 1u].op == IR_TEST_RR64 && ops[start_pos + 1u].r1 == RAX &&
+            ops[start_pos + 1u].r2 == RAX && ops[start_pos + 2u].op == IR_SETCC &&
+            ops[start_pos + 2u].r1 == CC_NE && ops[start_pos + 2u].r2 == RAX) {
+            out_val = (cv != 0) ? 1 : 0;
+            return true;
+        }
+        return false;
+    }
     __device__ __forceinline__ bool try_pop_rax_load(uint32_t start_pos) {
         if (!overflow && pos > start_pos && pos <= cap) {
             const IrOp& o = ops[pos - 1u];

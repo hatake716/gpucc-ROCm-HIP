@@ -306,6 +306,7 @@ struct PpTuState {
     uint32_t    max_macros;
     uint32_t*   bloom;       // [PP_BLOOM_WORDS] = 16 KB per TU
     uint32_t*   pragma_once;
+    uint32_t*   counter;
     uint32_t    epoch;
     int32_t     err_code;
 };
@@ -906,6 +907,8 @@ struct PpExpCtx {
     const char*        root_out_buf;
     int                min_hs_hit;
     uint64_t           call_exp_bloom[4];
+    bool               used_noncacheable_builtin = false;
+    uint32_t           counter_seq = 0u;
 };
 
 // Forward declaration
@@ -952,7 +955,29 @@ __device__ __forceinline__ bool pp_is_special_builtin(const char* s, uint32_t il
     if (ilen == 8u)  return dev_streq_cstr(s, 8, "__LINE__") || dev_streq_cstr(s, 8, "__FILE__");
     if (ilen == 11u) return dev_streq_cstr(s, 11, "__COUNTER__");
     if (ilen == 14u) return dev_streq_cstr(s, 14, "__GPUCC_STEM__");
+    if (ilen == 15u) return dev_streq_cstr(s, 15, "__GPUCC_IDENT__");
     return false;
+}
+
+template <typename CtxT, typename OutT>
+__device__ __forceinline__ void pp_emit_tu_stem(CtxT& ctx, OutT& out, bool quoted) {
+    ctx.used_dynamic_builtin = true;
+    ctx.used_noncacheable_builtin = true;
+    if (quoted) out.putc('"');
+    const GpuVfs& vfs = *ctx.vfs;
+    if (ctx.file_id >= 0 && ctx.file_id < (int32_t)vfs.num_files) {
+        const VfsFileEntry& f = vfs.d_files[ctx.file_id];
+        const char* p = vfs.d_paths + f.path_off;
+        uint32_t s0 = 0, e0 = f.path_len;
+        for (uint32_t q = 0; q < f.path_len; q++) if (p[q] == '/') s0 = q + 1;
+        for (uint32_t q = f.path_len; q > s0; q--) if (p[q - 1] == '.') { e0 = q - 1; break; }
+        for (uint32_t q = s0; q < e0; q++) {
+            char ch = p[q];
+            bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+            out.putc(ok ? ch : '_');
+        }
+    }
+    if (quoted) out.putc('"');
 }
 
 __device__ __forceinline__ bool pp_is_special_builtin_mut(const char* s, uint32_t ilen) {
@@ -1019,7 +1044,9 @@ __device__ __forceinline__ bool pp_slice_needs_expand(
                     if (pp_is_special_builtin(s + k, ilen)) return true;
                 }
             }
-            if (for_if_expr && ilen == 7 && c == 'd' && dev_streq_cstr(s + k, 7, "defined")) return true;
+            if (for_if_expr && ((ilen == 7 && c == 'd' && dev_streq_cstr(s + k, 7, "defined")) ||
+                                (ilen == 13 && c == '_' && dev_streq_cstr(s + k, 13, "__has_include")) ||
+                                (ilen == 18 && c == '_' && dev_streq_cstr(s + k, 18, "__has_include_next")))) return true;
             if constexpr (TRACK_MUT) {
                 if (mut_bloom && bloom_test_ldg(mut_bloom, PP_GBLOOM_MASK, ih)) {
                     if (hit_mut) *hit_mut = true;
@@ -1094,6 +1121,13 @@ __device__ __forceinline__ int pp_find_param_idx(
     return -1;
 }
 
+struct PpArgMemo {
+    uint32_t off;
+    uint32_t len;
+    uint8_t  st;
+    uint8_t  _pad[3];
+};
+
 // Lean standalone template expander for VMD_FUNC_NO_RESCAN with pre-compiled VfsNrSeg segments
 // (extracted out of pp_substitute_and_expand to eliminate 140B of stack arrays from every recursive frame!)
 template <bool TRACK_MUT = false>
@@ -1110,15 +1144,36 @@ __device__ __noinline__ void pp_expand_nr_segs(
     uint32_t    p_off[8];
     uint32_t    p_len[8];
     uint8_t     p_st[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t    mmark = 0u;
+    PpArgMemo*  extra_memo = nullptr;
+    if (nargs > 8 && ctx.scr) {
+        mmark = ctx.scr->mark();
+        uint32_t mneed = (uint32_t)nargs * (uint32_t)sizeof(PpArgMemo);
+        uint32_t mcap = 0u;
+        extra_memo = (PpArgMemo*)ctx.scr->alloc(mneed, mcap);
+        if (mcap >= mneed) {
+            for (int k = 8; k < nargs; k++) extra_memo[k].st = 0;
+        } else {
+            ctx.scr->restore(mmark);
+            extra_memo = nullptr;
+        }
+    }
     for (uint32_t s = 0; s < nseg; s++) {
         VfsNrSeg sg = segs[s];
         if (sg.lit_len) out.puts(body + sg.lit_off, sg.lit_len);
         int pidx = sg.param_idx;
         if (pidx >= 0 && pidx < nargs) {
-            if (pidx < 8 && p_st[pidx] == 1) {
-                if (p_len[pidx]) out.puts(p_ptr[pidx], p_len[pidx]);
-            } else if (pidx < 8 && p_st[pidx] == 2) {
-                out.puts(out.buf + p_off[pidx], p_len[pidx]);
+            uint8_t pst = (pidx < 8) ? p_st[pidx] : (extra_memo ? extra_memo[pidx].st : 0);
+            if (pst == 1) {
+                if (pidx < 8) {
+                    if (p_len[pidx]) out.puts(p_ptr[pidx], p_len[pidx]);
+                } else if (extra_memo[pidx].len) {
+                    out.puts(arg_buf + extra_memo[pidx].off, extra_memo[pidx].len);
+                }
+            } else if (pst == 2) {
+                uint32_t po = (pidx < 8) ? p_off[pidx] : extra_memo[pidx].off;
+                uint32_t pl = (pidx < 8) ? p_len[pidx] : extra_memo[pidx].len;
+                out.puts(out.buf + po, pl);
             } else {
                 const char* a = arg_buf + arg_off[pidx];
                 uint32_t al = arg_len[pidx];
@@ -1126,21 +1181,30 @@ __device__ __noinline__ void pp_expand_nr_segs(
                 while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
                 if (al == 0) {
                     if (pidx < 8) { p_ptr[pidx] = a; p_len[pidx] = 0; p_st[pidx] = 1; }
+                    else if (extra_memo) { extra_memo[pidx].off = (uint32_t)(a - arg_buf); extra_memo[pidx].len = 0; extra_memo[pidx].st = 1; }
                 } else if (!pp_slice_needs_expand<TRACK_MUT>(a, al, ctx.bloom, ctx.gbloom, ctx.for_if_expr, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
                     out.puts(a, al);
                     if (pidx < 8) { p_ptr[pidx] = a; p_len[pidx] = al; p_st[pidx] = 1; }
+                    else if (extra_memo) { extra_memo[pidx].off = (uint32_t)(a - arg_buf); extra_memo[pidx].len = al; extra_memo[pidx].st = 1; }
                 } else {
                     uint32_t s0 = out.len;
                     pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, out, hideset, hs_len, depth + 1);
-                    if (pidx < 8 && !out.overflow && out.len <= out.cap) {
-                        p_off[pidx] = s0;
-                        p_len[pidx] = out.len - s0;
-                        p_st[pidx]  = 2;
+                    if (!out.overflow && out.len <= out.cap) {
+                        if (pidx < 8) {
+                            p_off[pidx] = s0;
+                            p_len[pidx] = out.len - s0;
+                            p_st[pidx]  = 2;
+                        } else if (extra_memo) {
+                            extra_memo[pidx].off = s0;
+                            extra_memo[pidx].len = out.len - s0;
+                            extra_memo[pidx].st  = 2;
+                        }
                     }
                 }
             }
         }
     }
+    if (extra_memo) ctx.scr->restore(mmark);
 }
 
 // Substitute params, handle # and ##, then rescan with hideset U {mid}
@@ -1196,6 +1260,20 @@ __device__ __noinline__ void pp_substitute_and_expand(
         uint32_t arg_memo_off[4];
         uint32_t arg_memo_len[4];
         uint8_t  arg_memo_st[4] = {0, 0, 0, 0};
+        uint32_t mmark = 0u;
+        PpArgMemo* extra_memo = nullptr;
+        if (nargs > 4) {
+            mmark = scr.mark();
+            uint32_t mneed = (uint32_t)nargs * (uint32_t)sizeof(PpArgMemo);
+            uint32_t mcap = 0u;
+            extra_memo = (PpArgMemo*)scr.alloc(mneed, mcap);
+            if (mcap >= mneed) {
+                for (int k = 4; k < nargs; k++) extra_memo[k].st = 0;
+            } else {
+                scr.restore(mmark);
+                extra_memo = nullptr;
+            }
+        }
         bool is_1p = (m.num_params == 1 && !m.is_variadic);
         const char*   p0_str = nullptr;
         uint32_t      p0_len = 0u;
@@ -1236,8 +1314,11 @@ __device__ __noinline__ void pp_substitute_and_expand(
                 }
                 if (pidx >= 0) {
                     if (pidx < nargs) {
-                        if (pidx < 4 && arg_memo_st[pidx]) {
-                            out.puts(out.buf + arg_memo_off[pidx], arg_memo_len[pidx]);
+                        uint8_t mst = (pidx < 4) ? arg_memo_st[pidx] : (extra_memo ? extra_memo[pidx].st : 0);
+                        if (mst) {
+                            uint32_t mo = (pidx < 4) ? arg_memo_off[pidx] : extra_memo[pidx].off;
+                            uint32_t ml = (pidx < 4) ? arg_memo_len[pidx] : extra_memo[pidx].len;
+                            if (ml) out.puts(out.buf + mo, ml);
                         } else {
                             const char* a = arg_buf + arg_off[pidx];
                             uint32_t al = arg_len[pidx];
@@ -1251,10 +1332,16 @@ __device__ __noinline__ void pp_substitute_and_expand(
                                     pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, out, hideset, hs_len, depth + 1);
                                 }
                             }
-                            if (pidx < 4 && !out.overflow && out.len <= out.cap) {
-                                arg_memo_off[pidx] = s0;
-                                arg_memo_len[pidx] = out.len - s0;
-                                arg_memo_st[pidx]  = 1;
+                            if (!out.overflow && out.len <= out.cap) {
+                                if (pidx < 4) {
+                                    arg_memo_off[pidx] = s0;
+                                    arg_memo_len[pidx] = out.len - s0;
+                                    arg_memo_st[pidx]  = 1;
+                                } else if (extra_memo) {
+                                    extra_memo[pidx].off = s0;
+                                    extra_memo[pidx].len = out.len - s0;
+                                    extra_memo[pidx].st  = 1;
+                                }
                             }
                         }
                     }
@@ -1285,6 +1372,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
             out.putc((char)c);
             i++;
         }
+        if (extra_memo) scr.restore(mmark);
         return;
     }
 
@@ -1299,7 +1387,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
         if (m.is_variadic && !m.has_named_va) p_fchar_mask |= (1ULL << ('_' & 63u));
     }
 
-    // Per-invocation memoization of expanded parameters (4 slots -> compact stack frame!)
+    // Per-invocation memoization of expanded parameters (4 inline slots + scratch spill for arity > 4!)
     uint32_t arg_memo_off[4];
     uint32_t arg_memo_len[4];
     uint8_t  arg_memo_st[4] = {0, 0, 0, 0};
@@ -1309,11 +1397,23 @@ __device__ __noinline__ void pp_substitute_and_expand(
     uint32_t arg_bytes = 0;
     for (int k = 0; k < nargs; k++) arg_bytes += arg_len[k];
     uint32_t avail = (scr.pos < scr.cap) ? (scr.cap - scr.pos) : 0;
+    uint32_t mneed = (nargs > 4) ? ((uint32_t)nargs * (uint32_t)sizeof(PpArgMemo)) : 0u;
     uint32_t want = blen * 2u + arg_bytes * 4u + 65536u;
     if (want > 196608u) want = 196608u;
     if (avail > 8192u && want > (avail * 3u) / 4u) want = (avail * 3u) / 4u;
+    if (mneed > 0 && avail > mneed + 1024u && want > avail - mneed - 64u) want = avail - mneed - 64u;
     char* sub_buf = scr.alloc(want, sub_cap);
     if (sub_cap < 16) { scr.restore(smark); return; }
+    PpArgMemo* extra_memo = nullptr;
+    if (mneed > 0) {
+        uint32_t mcap = 0u;
+        extra_memo = (PpArgMemo*)scr.alloc(mneed, mcap);
+        if (mcap >= mneed) {
+            for (int k = 4; k < nargs; k++) extra_memo[k].st = 0;
+        } else {
+            extra_memo = nullptr;
+        }
+    }
     PpOutBuf sub{sub_buf, sub_cap - 1, 0, false};
 
     bool has_hash = (m.flags & VMD_HAS_HASH) != 0;
@@ -1421,10 +1521,13 @@ __device__ __noinline__ void pp_substitute_and_expand(
                         while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                         while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
                         sub.puts(a, al);
-                    } else if (pidx < 4 && arg_memo_st[pidx]) {
+                    } else if (pidx < 4 ? arg_memo_st[pidx] : (extra_memo ? extra_memo[pidx].st : 0)) {
+                        uint8_t  mst = (pidx < 4) ? arg_memo_st[pidx]  : extra_memo[pidx].st;
+                        uint32_t mo  = (pidx < 4) ? arg_memo_off[pidx] : extra_memo[pidx].off;
+                        uint32_t ml  = (pidx < 4) ? arg_memo_len[pidx] : extra_memo[pidx].len;
                         uint32_t ms = sub.len;
-                        sub.puts(sub_buf + arg_memo_off[pidx], arg_memo_len[pidx]);
-                        if (can_skip && arg_memo_st[pidx] == 2 && !sub.overflow && sub.len <= sub.cap && n_skips < 16) {
+                        if (ml) sub.puts(sub_buf + mo, ml);
+                        if (can_skip && mst == 2 && !sub.overflow && sub.len <= sub.cap && n_skips < 16) {
                             uint32_t q = j;
                             while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
                             if (q >= blen || body[q] != '(') {
@@ -1450,7 +1553,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                                 pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, sub, hideset, hs_len, depth + 1);
                             }
                         }
-                        if (pidx < 4 && !sub.overflow && sub.len <= sub.cap) {
+                        if (!sub.overflow && sub.len <= sub.cap && (pidx < 4 || extra_memo)) {
                             uint32_t alen = sub.len - s0;
                             uint8_t mst = 1;
                             if (can_skip && alen >= 128u && (was_pre || pp_is_clean_span(sub_buf + s0, alen))) {
@@ -1466,9 +1569,15 @@ __device__ __noinline__ void pp_substitute_and_expand(
                                     if (skips) skips[n_skips++] = {s0, sub.len};
                                 }
                             }
-                            arg_memo_off[pidx] = s0;
-                            arg_memo_len[pidx] = alen;
-                            arg_memo_st[pidx]  = mst;
+                            if (pidx < 4) {
+                                arg_memo_off[pidx] = s0;
+                                arg_memo_len[pidx] = alen;
+                                arg_memo_st[pidx]  = mst;
+                            } else {
+                                extra_memo[pidx].off = s0;
+                                extra_memo[pidx].len = alen;
+                                extra_memo[pidx].st  = mst;
+                            }
                         }
                     }
                 }
@@ -1701,9 +1810,9 @@ __device__ __noinline__ void pp_expand_buffer(
 
     if constexpr (TRACK_MUT) {
         if (ctx.hit_mut && *ctx.hit_mut) return;
-        if (depth > 18) { if (ctx.hit_mut) *ctx.hit_mut = true; return; }
+        if (depth > 34) { if (ctx.hit_mut) *ctx.hit_mut = true; return; }
     }
-    if (depth > 20) { out.puts(in, in_len); return; }
+    if (depth > 36) { out.puts(in, in_len); return; }
 
     uint32_t cur_line = line_no;
     // 1-entry identical-call memoization (turns binary-tree RPT_1024 -> RPT_512 -> ... -> RPT_2 from O(N) into O(log N)!)
@@ -1754,6 +1863,7 @@ __device__ __noinline__ void pp_expand_buffer(
                     if (ctx.hit_mut && (
                         (ilen == 8 && (dev_streq_cstr(id, 8, "__LINE__") || dev_streq_cstr(id, 8, "__FILE__"))) ||
                         (ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) ||
+                        (ilen == 15 && dev_streq_cstr(id, 15, "__GPUCC_IDENT__")) ||
                         (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) ||
                         (ilen == 13 && dev_streq_cstr(id, 13, "__has_include")) ||
                         (ilen == 18 && dev_streq_cstr(id, 18, "__has_include_next")) ||
@@ -1775,24 +1885,49 @@ __device__ __noinline__ void pp_expand_buffer(
                     }
                     out.putc('"'); i = j; continue;
                 }
-                if (ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) {
-                    ctx.used_dynamic_builtin = true;
-                    out.putc('"');
-                    const GpuVfs& vfs = *ctx.vfs;
-                    if (ctx.file_id >= 0 && ctx.file_id < (int32_t)vfs.num_files) {
-                        const VfsFileEntry& f = vfs.d_files[ctx.file_id];
-                        const char* p = vfs.d_paths + f.path_off;
-                        uint32_t s0 = 0, e0 = f.path_len;
-                        for (uint32_t q = 0; q < f.path_len; q++) if (p[q] == '/') s0 = q + 1;
-                        for (uint32_t q = f.path_len; q > s0; q--) if (p[q - 1] == '.') { e0 = q - 1; break; }
-                        for (uint32_t q = s0; q < e0; q++) out.putc(p[q] == '-' ? '_' : p[q]);
-                    }
-                    out.putc('"'); i = j; continue;
+                if ((ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) ||
+                    (ilen == 15 && dev_streq_cstr(id, 15, "__GPUCC_IDENT__"))) {
+                    pp_emit_tu_stem(ctx, out, ilen == 14);
+                    i = j; continue;
                 }
                 if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
                     ctx.used_dynamic_builtin = true;
-                    out.put_uint(cur_line * 31u + i); i = j; continue;
+                    ctx.used_noncacheable_builtin = true;
+                    uint32_t cv = (ctx.st && ctx.st->counter) ? atomicAdd(ctx.st->counter, 1u)
+                                                              : (cur_line * 31u + i + ctx.counter_seq++ * 997u);
+                    out.put_uint(cv); i = j; continue;
                 }
+            }
+            if (ctx.for_if_expr && c == '_' && ilen >= 13 &&
+                ((ilen == 13 && dev_streq_cstr(id, 13, "__has_include")) ||
+                 (ilen == 18 && dev_streq_cstr(id, 18, "__has_include_next")))) {
+                uint32_t k = j;
+                while (k < in_len && (in[k] == ' ' || in[k] == '\t')) k++;
+                bool resolved = false;
+                if (k < in_len && in[k] == '(') {
+                    k++;
+                    while (k < in_len && (in[k] == ' ' || in[k] == '\t')) k++;
+                    bool is_q = false;
+                    const char* p_ptr = nullptr;
+                    uint32_t p_len = 0;
+                    if (k < in_len && (in[k] == '"' || in[k] == '<')) {
+                        is_q = (in[k] == '"');
+                        char end_c = is_q ? '"' : '>';
+                        k++;
+                        uint32_t ps = k;
+                        while (k < in_len && in[k] != end_c && in[k] != '\n') k++;
+                        p_ptr = in + ps;
+                        p_len = k - ps;
+                        if (k < in_len && in[k] == end_c) k++;
+                    }
+                    while (k < in_len && in[k] != ')' && in[k] != '\n') k++;
+                    if (k < in_len && in[k] == ')') k++;
+                    if (ctx.vfs && p_ptr && p_len > 0) {
+                        resolved = (vfs_resolve_include(*ctx.vfs, ctx.file_id, p_ptr, p_len, is_q, ilen == 18) >= 0);
+                    }
+                }
+                out.putc(resolved ? '1' : '0');
+                i = k; continue;
             }
             if (ctx.for_if_expr && ilen == 7 && c == 'd' && dev_streq_cstr(id, 7, "defined")) {
                 uint32_t k = j;
@@ -1826,7 +1961,9 @@ __device__ __noinline__ void pp_expand_buffer(
                     }
                     is_def = (dmid >= 0) ||
                              dev_streq_cstr(in + ns, ne - ns, "__LINE__") ||
-                             dev_streq_cstr(in + ns, ne - ns, "__FILE__");
+                             dev_streq_cstr(in + ns, ne - ns, "__FILE__") ||
+                             dev_streq_cstr(in + ns, ne - ns, "__has_include") ||
+                             dev_streq_cstr(in + ns, ne - ns, "__has_include_next");
                 }
                 out.putc(is_def ? '1' : '0');
                 i = k; continue;
@@ -2413,24 +2550,17 @@ __device__ __noinline__ bool pp_emit_special_builtin_ni(
         out.putc('"');
         return true;
     }
-    if (ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) {
-        ctx.used_dynamic_builtin = true;
-        out.putc('"');
-        const GpuVfs& vfs = *ctx.vfs;
-        if (ctx.file_id >= 0 && ctx.file_id < (int32_t)vfs.num_files) {
-            const VfsFileEntry& f = vfs.d_files[ctx.file_id];
-            const char* p = vfs.d_paths + f.path_off;
-            uint32_t s0 = 0, e0 = f.path_len;
-            for (uint32_t q = 0; q < f.path_len; q++) if (p[q] == '/') s0 = q + 1;
-            for (uint32_t q = f.path_len; q > s0; q--) if (p[q - 1] == '.') { e0 = q - 1; break; }
-            for (uint32_t q = s0; q < e0; q++) out.putc(p[q] == '-' ? '_' : p[q]);
-        }
-        out.putc('"');
+    if ((ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) ||
+        (ilen == 15 && dev_streq_cstr(id, 15, "__GPUCC_IDENT__"))) {
+        pp_emit_tu_stem(ctx, out, ilen == 14);
         return true;
     }
     if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
         ctx.used_dynamic_builtin = true;
-        out.put_uint(cur_line * 31u + pos_i);
+        ctx.used_noncacheable_builtin = true;
+        uint32_t cv = (ctx.st && ctx.st->counter) ? atomicAdd(ctx.st->counter, 1u)
+                                                  : (cur_line * 31u + pos_i + ctx.counter_seq++ * 997u);
+        out.put_uint(cv);
         return true;
     }
     return false;
@@ -2639,7 +2769,7 @@ enum PpCallFlags : uint8_t {
     CF_PAREN_WRAP = 1 << 4,
 };
 
-static constexpr int PP_ITER_MAX_STK = 20;
+static constexpr int PP_ITER_MAX_STK = 36;
 
 // Compact <=200B explicit stack frame (20 * 200 = 4,000B -> 16 blocks = 64,000B <= 64KB SMEM, keeping 64KB L1/SM!)
 struct PpIterFrame {
@@ -2686,34 +2816,36 @@ struct PpIterFrame {
             const uint32_t* arg_off;
             const uint32_t* arg_len;
             PpSpanSkip*     skips;
+            PpArgMemo*      extra_memo;
             uint64_t        p_fchar_mask;
             int32_t  mid;
             uint32_t def_id;
             uint32_t pre_exp_mask;
-            uint32_t arg_memo_off[6];
-            uint32_t arg_memo_len[6];
+            uint32_t arg_memo_off[4];
+            uint32_t arg_memo_len[4];
             uint32_t arg_s0;
             uint32_t post_j;
             uint32_t s_aoff0, s_alen0; // inline storage for fast 1-param arg so no scratch needed!
             int16_t  nargs;
             uint8_t  cur_pidx;
             uint8_t  n_skips;
-            uint8_t  arg_memo_st[6];
+            uint8_t  arg_memo_st[4];
         } subst;
 
         struct {
             const char*     arg_buf;
             const uint32_t* arg_off;
             const uint32_t* arg_len;
+            PpArgMemo*      extra_memo;
             uint32_t nr_seg_off;
             uint32_t def_id;
-            uint32_t p_off[6]; // if p_st==1 -> offset in arg_buf; if p_st==2 -> offset in out.buf
-            uint32_t p_len[6];
+            uint32_t p_off[4]; // if p_st==1 -> offset in arg_buf; if p_st==2 -> offset in out.buf
+            uint32_t p_len[4];
             uint32_t arg_s0;
             uint32_t s_aoff0, s_alen0;
             int16_t  nargs;
             uint8_t  cur_pidx;
-            uint8_t  p_st[6];
+            uint8_t  p_st[4];
         } nrseg;
     } u;
 };
@@ -2744,9 +2876,24 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
 
     if ((m.flags & VMD_FUNC_NO_RESCAN) && sh.nr_segs && m.nr_seg_cnt > 0) {
         if (parent_sp + 1 >= PP_ITER_MAX_STK) return false;
+        uint32_t smark = scr.mark();
+        uint8_t sflags = 0u;
+        PpArgMemo* extra_memo = nullptr;
+        if (nargs > 4) {
+            uint32_t mneed = (uint32_t)nargs * (uint32_t)sizeof(PpArgMemo);
+            uint32_t mcap = 0u;
+            extra_memo = (PpArgMemo*)scr.alloc(mneed, mcap);
+            if (mcap >= mneed) {
+                for (int k = 4; k < nargs; k++) extra_memo[k].st = 0;
+                sflags = 4u;
+            } else {
+                scr.restore(smark);
+                extra_memo = nullptr;
+            }
+        }
         PpIterFrame& nf = stk[parent_sp + 1];
-        nf.kind = ITF_NRSEG; nf.pop_act = pop_act; nf.depth = depth; nf.sub_flags = 0;
-        nf.cur_line = cur_line; nf.scr_mark = 0; nf.i = 0; nf.in_len = m.nr_seg_cnt;
+        nf.kind = ITF_NRSEG; nf.pop_act = pop_act; nf.depth = depth; nf.sub_flags = sflags;
+        nf.cur_line = cur_line; nf.scr_mark = smark; nf.i = 0; nf.in_len = m.nr_seg_cnt;
         nf.in = sh.text + m.body_off; nf.out = dst_out; nf.hs = eff_hs; nf.hs_len = (int16_t)eff_hs_len;
         nf.u.nrseg.nr_seg_off = m.nr_seg_off;
         nf.u.nrseg.def_id     = def_id;
@@ -2756,7 +2903,8 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
         nf.u.nrseg.arg_off    = use_inline_1p ? &nf.u.nrseg.s_aoff0 : arg_off;
         nf.u.nrseg.arg_len    = use_inline_1p ? &nf.u.nrseg.s_alen0 : arg_len;
         nf.u.nrseg.nargs      = (int16_t)nargs;
-        for (int k = 0; k < 6; k++) nf.u.nrseg.p_st[k] = 0;
+        nf.u.nrseg.extra_memo = extra_memo;
+        for (int k = 0; k < 4; k++) nf.u.nrseg.p_st[k] = 0;
         return true;
     }
 
@@ -2800,12 +2948,24 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     if (use_inline_1p) arg_bytes = s_alen0;
     else { for (int k = 0; k < nargs; k++) arg_bytes += arg_len[k]; }
     uint32_t avail = (scr.pos < scr.cap) ? (scr.cap - scr.pos) : 0u;
+    uint32_t mneed = (nargs > 4) ? ((uint32_t)nargs * (uint32_t)sizeof(PpArgMemo)) : 0u;
     uint32_t want  = m.body_len * 2u + arg_bytes * 4u + 65536u;
     if (want > 196608u) want = 196608u;
     if (avail > 8192u && want > (avail * 3u) / 4u) want = (avail * 3u) / 4u;
+    if (mneed > 0 && avail > mneed + 1024u && want > avail - mneed - 64u) want = avail - mneed - 64u;
     uint32_t sub_cap = 0;
     char* sub_buf = scr.alloc(want, sub_cap);
     if (sub_cap < 16u) { scr.restore(smark); return false; }
+    PpArgMemo* extra_memo = nullptr;
+    if (mneed > 0) {
+        uint32_t mcap = 0u;
+        extra_memo = (PpArgMemo*)scr.alloc(mneed, mcap);
+        if (mcap >= mneed) {
+            for (int k = 4; k < nargs; k++) extra_memo[k].st = 0;
+        } else {
+            extra_memo = nullptr;
+        }
+    }
 
     PpIterFrame& sf = stk[parent_sp + 1];
     sf.kind      = ITF_SUBST;
@@ -2832,7 +2992,8 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     sf.u.subst.pre_exp_mask = pre_exp_mask;
     sf.u.subst.p_fchar_mask = pp_build_param_fchar_mask_ni(m, sh);
     sf.u.subst.skips        = nullptr;
-    for (int k = 0; k < 6; k++) sf.u.subst.arg_memo_st[k] = 0;
+    sf.u.subst.extra_memo   = extra_memo;
+    for (int k = 0; k < 4; k++) sf.u.subst.arg_memo_st[k] = 0;
     return true;
 }
 
@@ -3227,9 +3388,24 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         f.u.scan.call_arg_mark   = arg_mark;
         f.u.scan.call_alias_mark = alias_hs_mark;
         f.i = k; f.out = out; f.cur_line = cur_line; f.u.scan.next_sk_s = next_sk_s;
+        uint32_t nsmark = scr.mark();
+        uint8_t nsflags = 0u;
+        PpArgMemo* extra_memo = nullptr;
+        if (nargs > 4) {
+            uint32_t mneed = (uint32_t)nargs * (uint32_t)sizeof(PpArgMemo);
+            uint32_t mcap = 0u;
+            extra_memo = (PpArgMemo*)scr.alloc(mneed, mcap);
+            if (mcap >= mneed) {
+                for (int q = 4; q < nargs; q++) extra_memo[q].st = 0;
+                nsflags = 4u;
+            } else {
+                scr.restore(nsmark);
+                extra_memo = nullptr;
+            }
+        }
         PpIterFrame& nf = stk[sp + 1];
-        nf.kind = ITF_NRSEG; nf.pop_act = POP_NRSEG_DONE; nf.depth = f.depth; nf.sub_flags = 0;
-        nf.cur_line = cur_line; nf.scr_mark = 0; nf.i = 0; nf.in_len = m.nr_seg_cnt;
+        nf.kind = ITF_NRSEG; nf.pop_act = POP_NRSEG_DONE; nf.depth = f.depth; nf.sub_flags = nsflags;
+        nf.cur_line = cur_line; nf.scr_mark = nsmark; nf.i = 0; nf.in_len = m.nr_seg_cnt;
         nf.in = sh.text + m.body_off; nf.out = out; nf.hs = eff_hs; nf.hs_len = (int16_t)eff_hs_len;
         nf.u.nrseg.nr_seg_off = m.nr_seg_off;
         nf.u.nrseg.def_id     = m_def_id;
@@ -3239,7 +3415,8 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         nf.u.nrseg.arg_off    = fast_1p_done ? &nf.u.nrseg.s_aoff0 : arg_off;
         nf.u.nrseg.arg_len    = fast_1p_done ? &nf.u.nrseg.s_alen0 : arg_len;
         nf.u.nrseg.nargs      = (int16_t)nargs;
-        for (int q = 0; q < 6; q++) nf.u.nrseg.p_st[q] = 0;
+        nf.u.nrseg.extra_memo = extra_memo;
+        for (int q = 0; q < 4; q++) nf.u.nrseg.p_st[q] = 0;
         sp++; pushed = true; return true;
     }
 
@@ -3518,7 +3695,7 @@ __device__ __forceinline__ void pp_expand_iter(
         if (f.kind == ITF_SCAN) {
             PpOutBuf out = f.out;
             uint32_t cur_line = f.cur_line;
-            if (f.depth > 20u) {
+            if (f.depth > 36u) {
                 pp_out_puts_fast(out, f.in + f.i, f.in_len - f.i);
                 f.i = f.in_len;
             }
@@ -3739,10 +3916,16 @@ __device__ __forceinline__ void pp_expand_iter(
                 if (sg.lit_len) pp_out_puts_fast(out, body + sg.lit_off, sg.lit_len);
                 int pidx = sg.param_idx;
                 if (pidx >= 0 && pidx < f.u.nrseg.nargs) {
-                    if (pidx < 6 && f.u.nrseg.p_st[pidx] == 1) {
-                        if (f.u.nrseg.p_len[pidx]) pp_out_puts_fast(out, f.u.nrseg.arg_buf + f.u.nrseg.p_off[pidx], f.u.nrseg.p_len[pidx]);
-                    } else if (pidx < 6 && f.u.nrseg.p_st[pidx] == 2) {
-                        pp_out_puts_fast(out, out.buf + f.u.nrseg.p_off[pidx], f.u.nrseg.p_len[pidx]);
+                    PpArgMemo* em = f.u.nrseg.extra_memo;
+                    uint8_t pst = (pidx < 4) ? f.u.nrseg.p_st[pidx] : (em ? em[pidx].st : 0);
+                    if (pst == 1) {
+                        uint32_t po = (pidx < 4) ? f.u.nrseg.p_off[pidx] : em[pidx].off;
+                        uint32_t pl = (pidx < 4) ? f.u.nrseg.p_len[pidx] : em[pidx].len;
+                        if (pl) pp_out_puts_fast(out, f.u.nrseg.arg_buf + po, pl);
+                    } else if (pst == 2) {
+                        uint32_t po = (pidx < 4) ? f.u.nrseg.p_off[pidx] : em[pidx].off;
+                        uint32_t pl = (pidx < 4) ? f.u.nrseg.p_len[pidx] : em[pidx].len;
+                        pp_out_puts_fast(out, out.buf + po, pl);
                     } else {
                         uint32_t aoff = f.u.nrseg.arg_off[pidx];
                         uint32_t al   = f.u.nrseg.arg_len[pidx];
@@ -3750,10 +3933,12 @@ __device__ __forceinline__ void pp_expand_iter(
                         while (al > 0 && is_space_ch((unsigned char)*a)) { a++; aoff++; al--; }
                         while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
                         if (al == 0) {
-                            if (pidx < 6) { f.u.nrseg.p_off[pidx] = aoff; f.u.nrseg.p_len[pidx] = 0; f.u.nrseg.p_st[pidx] = 1; }
+                            if (pidx < 4) { f.u.nrseg.p_off[pidx] = aoff; f.u.nrseg.p_len[pidx] = 0; f.u.nrseg.p_st[pidx] = 1; }
+                            else if (em)  { em[pidx].off = aoff; em[pidx].len = 0; em[pidx].st = 1; }
                         } else if (!pp_slice_needs_expand_fast(a, al, st, bloom, ctx.gbloom, ctx.deps, hmask)) {
                             pp_out_puts_fast(out, a, al);
-                            if (pidx < 6) { f.u.nrseg.p_off[pidx] = aoff; f.u.nrseg.p_len[pidx] = al; f.u.nrseg.p_st[pidx] = 1; }
+                            if (pidx < 4) { f.u.nrseg.p_off[pidx] = aoff; f.u.nrseg.p_len[pidx] = al; f.u.nrseg.p_st[pidx] = 1; }
+                            else if (em)  { em[pidx].off = aoff; em[pidx].len = al; em[pidx].st = 1; }
                         } else if (sp + 1 < PP_ITER_MAX_STK) {
                             f.i = s; f.out = out;
                             f.u.nrseg.cur_pidx = (uint8_t)pidx;
@@ -3771,6 +3956,7 @@ __device__ __forceinline__ void pp_expand_iter(
             }
             if (pushed) continue;
             f.i = s; f.out = out;
+            if (f.sub_flags & 4u) scr.restore(f.scr_mark);
 
         } else {
             PpOutBuf out = f.out;
@@ -3926,10 +4112,15 @@ __device__ __forceinline__ void pp_expand_iter(
                                 while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                                 while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
                                 pp_out_puts_fast(out, a, al);
-                            } else if (pidx < 6 && f.u.subst.arg_memo_st[pidx]) {
+                            } else if (pidx < 4 ? f.u.subst.arg_memo_st[pidx]
+                                                : (f.u.subst.extra_memo ? f.u.subst.extra_memo[pidx].st : 0)) {
+                                PpArgMemo* em = f.u.subst.extra_memo;
+                                uint8_t  mst = (pidx < 4) ? f.u.subst.arg_memo_st[pidx]  : em[pidx].st;
+                                uint32_t mo  = (pidx < 4) ? f.u.subst.arg_memo_off[pidx] : em[pidx].off;
+                                uint32_t ml  = (pidx < 4) ? f.u.subst.arg_memo_len[pidx] : em[pidx].len;
                                 uint32_t ms = out.len;
-                                pp_out_puts_fast(out, out.buf + f.u.subst.arg_memo_off[pidx], f.u.subst.arg_memo_len[pidx]);
-                                if (f.u.subst.arg_memo_st[pidx] == 2 && !out.overflow && out.len <= out.cap && f.u.subst.n_skips < 16) {
+                                if (ml) pp_out_puts_fast(out, out.buf + mo, ml);
+                                if (mst == 2 && !out.overflow && out.len <= out.cap && f.u.subst.n_skips < 16) {
                                     uint32_t q = j;
                                     while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
                                     if (q >= blen || body[q] != '(') {
@@ -3950,7 +4141,7 @@ __device__ __forceinline__ void pp_expand_iter(
                                 bool was_pre = (pidx < 32 && (f.u.subst.pre_exp_mask & (1u << pidx)) != 0u);
                                 if (al == 0 || was_pre || !pp_slice_needs_expand_fast(a, al, st, bloom, ctx.gbloom, ctx.deps, hmask)) {
                                     if (al > 0) pp_out_puts_fast(out, a, al);
-                                    if (pidx < 6 && !out.overflow && out.len <= out.cap) {
+                                    if (!out.overflow && out.len <= out.cap && (pidx < 4 || f.u.subst.extra_memo)) {
                                         uint32_t alen = out.len - s0;
                                         uint8_t mst = 1;
                                         if (alen >= 32u && (was_pre || pp_is_clean_span(out.buf + s0, alen))) {
@@ -3966,9 +4157,15 @@ __device__ __forceinline__ void pp_expand_iter(
                                                 if (f.u.subst.skips) f.u.subst.skips[f.u.subst.n_skips++] = {s0, out.len};
                                             }
                                         }
-                                        f.u.subst.arg_memo_off[pidx] = s0;
-                                        f.u.subst.arg_memo_len[pidx] = alen;
-                                        f.u.subst.arg_memo_st[pidx]  = mst;
+                                        if (pidx < 4) {
+                                            f.u.subst.arg_memo_off[pidx] = s0;
+                                            f.u.subst.arg_memo_len[pidx] = alen;
+                                            f.u.subst.arg_memo_st[pidx]  = mst;
+                                        } else {
+                                            f.u.subst.extra_memo[pidx].off = s0;
+                                            f.u.subst.extra_memo[pidx].len = alen;
+                                            f.u.subst.extra_memo[pidx].st  = mst;
+                                        }
                                     }
                                 } else if (sp + 1 < PP_ITER_MAX_STK) {
                                     f.sub_flags = (f.sub_flags & ~2u);
@@ -4068,7 +4265,7 @@ __device__ __forceinline__ void pp_expand_iter(
 
         if (pact == POP_SUBST_ARG) {
             int pidx = (int)p.u.subst.cur_pidx;
-            if (pidx < 6 && !p.out.overflow && p.out.len <= p.out.cap) {
+            if ((pidx < 4 || p.u.subst.extra_memo) && !p.out.overflow && p.out.len <= p.out.cap) {
                 uint32_t s0   = p.u.subst.arg_s0;
                 uint32_t alen = p.out.len - s0;
                 uint8_t  mst  = 1;
@@ -4085,16 +4282,28 @@ __device__ __forceinline__ void pp_expand_iter(
                         if (p.u.subst.skips) p.u.subst.skips[p.u.subst.n_skips++] = {s0, p.out.len};
                     }
                 }
-                p.u.subst.arg_memo_off[pidx] = s0;
-                p.u.subst.arg_memo_len[pidx] = alen;
-                p.u.subst.arg_memo_st[pidx]  = mst;
+                if (pidx < 4) {
+                    p.u.subst.arg_memo_off[pidx] = s0;
+                    p.u.subst.arg_memo_len[pidx] = alen;
+                    p.u.subst.arg_memo_st[pidx]  = mst;
+                } else {
+                    p.u.subst.extra_memo[pidx].off = s0;
+                    p.u.subst.extra_memo[pidx].len = alen;
+                    p.u.subst.extra_memo[pidx].st  = mst;
+                }
             }
         } else if (pact == POP_NRSEG_ARG) {
             int pidx = (int)p.u.nrseg.cur_pidx;
-            if (pidx < 6 && !p.out.overflow && p.out.len <= p.out.cap) {
-                p.u.nrseg.p_off[pidx] = p.u.nrseg.arg_s0;
-                p.u.nrseg.p_len[pidx] = p.out.len - p.u.nrseg.arg_s0;
-                p.u.nrseg.p_st[pidx]  = 2;
+            if ((pidx < 4 || p.u.nrseg.extra_memo) && !p.out.overflow && p.out.len <= p.out.cap) {
+                if (pidx < 4) {
+                    p.u.nrseg.p_off[pidx] = p.u.nrseg.arg_s0;
+                    p.u.nrseg.p_len[pidx] = p.out.len - p.u.nrseg.arg_s0;
+                    p.u.nrseg.p_st[pidx]  = 2;
+                } else {
+                    p.u.nrseg.extra_memo[pidx].off = p.u.nrseg.arg_s0;
+                    p.u.nrseg.extra_memo[pidx].len = p.out.len - p.u.nrseg.arg_s0;
+                    p.u.nrseg.extra_memo[pidx].st  = 2;
+                }
             }
         } else if (pact == POP_PAREN_DONE) {
             if (p.u.scan.call_flags & CF_PAREN_WRAP) p.out.putc(')');
@@ -4218,7 +4427,9 @@ struct PpIfParser {
                 if (ml > 0) {
                     is_def = (bloom_test(st->bloom, PP_BLOOM_MASK, mh) &&
                               pp_find_macro_epoch(*st, *sh, s + ms, ml, mh, st->epoch) >= 0) ||
-                             (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__")));
+                             (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__"))) ||
+                             (ml == 13 && dev_streq_cstr(s + ms, 13, "__has_include")) ||
+                             (ml == 18 && dev_streq_cstr(s + ms, 18, "__has_include_next"));
                 }
                 return {is_def ? 1 : 0, false};
             }
@@ -4233,7 +4444,9 @@ struct PpIfParser {
             }
             if (s[ns] == '_' && s[ns + 1] == '_' &&
                 ((nl == 8 && (dev_streq_cstr(s + ns, 8, "__LINE__") || dev_streq_cstr(s + ns, 8, "__FILE__"))) ||
-                 (nl == 11 && dev_streq_cstr(s + ns, 11, "__COUNTER__")))) {
+                 (nl == 11 && dev_streq_cstr(s + ns, 11, "__COUNTER__")) ||
+                 (nl == 13 && dev_streq_cstr(s + ns, 13, "__has_include")) ||
+                 (nl == 18 && dev_streq_cstr(s + ns, 18, "__has_include_next")))) {
                 need_expand = true;
                 return {0, false};
             }
@@ -4705,7 +4918,9 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                     bool is_def = false;
                     if (dead_depth == 0 && ml > 0) {
                         is_def = (pp_if_lookup_active(st, sh, s + ms, ml, mh) >= 0) ||
-                                 (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__")));
+                                 (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__"))) ||
+                                 (ml == 13 && dev_streq_cstr(s + ms, 13, "__has_include")) ||
+                                 (ml == 18 && dev_streq_cstr(s + ms, 18, "__has_include_next"));
                     }
                     if (!push_val(is_def ? 1 : 0, false)) return false;
                     expect_val = false;
@@ -4724,7 +4939,9 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                 }
                 if (c == '_' && nl >= 8 && s[ns + 1] == '_' &&
                     ((nl == 8 && (dev_streq_cstr(s + ns, 8, "__LINE__") || dev_streq_cstr(s + ns, 8, "__FILE__"))) ||
-                     (nl == 11 && dev_streq_cstr(s + ns, 11, "__COUNTER__")))) {
+                     (nl == 11 && dev_streq_cstr(s + ns, 11, "__COUNTER__")) ||
+                     (nl == 13 && dev_streq_cstr(s + ns, 13, "__has_include")) ||
+                     (nl == 18 && dev_streq_cstr(s + ns, 18, "__has_include_next")))) {
                     return false;
                 }
                 int32_t mid = pp_if_lookup_active(st, sh, s + ns, nl, h);
@@ -5261,9 +5478,12 @@ __device__ __noinline__ bool pp_eval_if_bc(
             case IBC_PUSH_DEFINED: {
                 if (sp >= 16) return false;
                 bool is_def = (pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val) >= 0);
-                if (!is_def && inst.len == 8u &&
-                    (dev_streq_cstr(vfs_data + inst.aux, 8u, "__LINE__") ||
-                     dev_streq_cstr(vfs_data + inst.aux, 8u, "__FILE__"))) {
+                if (!is_def &&
+                    ((inst.len == 8u &&
+                      (dev_streq_cstr(vfs_data + inst.aux, 8u, "__LINE__") ||
+                       dev_streq_cstr(vfs_data + inst.aux, 8u, "__FILE__"))) ||
+                     (inst.len == 13u && dev_streq_cstr(vfs_data + inst.aux, 13u, "__has_include")) ||
+                     (inst.len == 18u && dev_streq_cstr(vfs_data + inst.aux, 18u, "__has_include_next")))) {
                     is_def = true;
                 }
                 if (inst.flags & 1u) is_def = !is_def;
@@ -5339,6 +5559,10 @@ __device__ __noinline__ bool pp_eval_if_bc(
             }
             case IBC_CALL_UNDEF_CHK: {
                 if (sp >= 16) return false;
+                if ((inst.len == 13u && dev_streq_cstr(vfs_data + inst.aux, 13u, "__has_include")) ||
+                    (inst.len == 18u && dev_streq_cstr(vfs_data + inst.aux, 18u, "__has_include_next"))) {
+                    return false;
+                }
                 int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
                 if (mid < 0) {
                     vals[sp] = 0; is_u &= ~(1u << sp); sp++;
@@ -6051,14 +6275,26 @@ __global__ void k_vfs_predecode_dirs(
         while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
         uint32_t ns = k;
         while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
-        if (k > ns) { d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns); }
+        if (k > ns) {
+            d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns);
+            if ((d.arg_len == 13 && dev_streq_cstr(data + d.arg_off, 13, "__has_include")) ||
+                (d.arg_len == 18 && dev_streq_cstr(data + d.arg_off, 18, "__has_include_next"))) {
+                d.kind = DIR_IF_1;
+            }
+        }
     } else if (kw_l == 6 && dev_streq_cstr(data + kw_s, 6, "ifndef")) {
         d.kind = DIR_IFNDEF;
         uint32_t k = rest_s;
         while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
         uint32_t ns = k;
         while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
-        if (k > ns) { d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns); }
+        if (k > ns) {
+            d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns);
+            if ((d.arg_len == 13 && dev_streq_cstr(data + d.arg_off, 13, "__has_include")) ||
+                (d.arg_len == 18 && dev_streq_cstr(data + d.arg_off, 18, "__has_include_next"))) {
+                d.kind = DIR_IF_0;
+            }
+        }
     } else if (kw_l == 2 && dev_streq_cstr(data + kw_s, 2, "if")) {
         d.kind = DIR_IF;
         // Fast-fold simple `#if 0`, `#if 1`, `#if defined(X)`, `#if !defined(X)`!
@@ -6092,6 +6328,10 @@ __global__ void k_vfs_predecode_dirs(
                             d.arg_off  = rk;
                             d.arg_len  = ne - ns;
                             d.arg_hash = fnv1a_hash(data + rk, ne - ns);
+                            if ((d.arg_len == 13 && dev_streq_cstr(data + d.arg_off, 13, "__has_include")) ||
+                                (d.arg_len == 18 && dev_streq_cstr(data + d.arg_off, 18, "__has_include_next"))) {
+                                d.kind = (d.kind == DIR_IFDEF) ? DIR_IF_1 : DIR_IF_0;
+                            }
                             break;
                         }
                         rk++;
@@ -6795,7 +7035,7 @@ __global__ void k_vfs_classify_gaps(
             gf |= (uint8_t)(cl << 4);
         }
         if (has_heavy) gf |= GAP_HAS_HEAVY;
-    } else if (glen <= 8192u) {
+    } else if (glen <= 65536u) {
         uint8_t dk = d_dirs[did].kind;
         bool is_cond = (dk >= DIR_IFDEF && dk <= DIR_ENDIF) || dk == DIR_ELIF_0 || dk == DIR_ELIF_1;
         if (is_cond) {
@@ -7164,17 +7404,17 @@ __device__ __noinline__ void run_pp_skeleton_one(
             if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
             uint32_t close_rel = UINT32_MAX;
             int nbal = scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, close_rel);
-            if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 49152u) {
+            if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 65536u) {
                 emit_chunk(fr.file_id, fr.data_off + rel_s, close_rel, line_s, CHK_CONT_PREV, UINT32_MAX);
                 my_chunks[cont_leader].epoch = st.epoch;
                 cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0;
                 for (uint32_t p = rel_s; p < rel_s + close_rel; p++) if (fdata[p] == '\n') line_s++;
                 rel_s += close_rel;
                 cur_did = UINT32_MAX;
-                gflags = 0;
+                gflags = before_cond_dir ? GAP_UNBAL_OPEN_PAREN : 0;
                 if (rel_s >= rel_e) return;
                 // Fall through to emit remainder normally (and check if it opens a new unbalanced paren!)
-            } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 49152u) {
+            } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 65536u) {
                 emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, CHK_CONT_PREV, UINT32_MAX);
                 my_chunks[cont_leader].epoch = st.epoch;
                 cont_pbal = nbal;
@@ -7190,7 +7430,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             ((gflags & GAP_UNBAL_OPEN_PAREN) != 0)) {
             if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
             PpChunk& lc = my_chunks[nchunks - 1];
-            if (lc.src_len > 0 && lc.src_len <= 49152u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
+            if (lc.src_len > 0 && lc.src_len <= 65536u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
                 // O(1) exact pbal from k_vfs_classify_gaps upper 4 bits (eliminates 5M+ clk scan_paren_bal on sqlite3.c!)
                 int b = (int)(gflags >> 4);
                 if (b == 0 || b >= 15) {
@@ -7490,7 +7730,22 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     bool quoted = (inc_s[0] == '"');
                     char close = quoted ? '"' : '>';
                     uint32_t e = 1; while (e < inc_l && inc_s[e] != close) e++;
-                    if (e > 1) target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT);
+                    if (e > 1) {
+                        target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT);
+                        if (target < 0) {
+                            char compact[256];
+                            uint32_t clen = 0;
+                            bool had_sp = false;
+                            for (uint32_t ci = 1; ci < e; ci++) {
+                                char ch = inc_s[ci];
+                                if (ch == ' ' || ch == '\t') { had_sp = true; continue; }
+                                if (clen < 255) compact[clen++] = ch;
+                            }
+                            if (had_sp && clen > 0) {
+                                target = vfs_resolve_include(vfs, fr.file_id, compact, clen, quoted, dk == DIR_INCLUDE_NEXT);
+                            }
+                        }
+                    }
                 }
                 scr.restore(sm);
             }
@@ -8340,6 +8595,10 @@ __global__ void k_pp_clone_template(
         dst.num_macros = src.num_macros;
         dst.epoch      = src.epoch;
         dst.err_code   = 0;
+        if (dst.counter) {
+            uint32_t tmpl_cnt = (d_tmpl && d_tmpl[0].counter) ? *d_tmpl[0].counter : 0u;
+            *dst.counter = (pid >= 0 && d_pch_states) ? (tmpl_cnt + 100000u) : tmpl_cnt;
+        }
     }
 }
 
@@ -8884,15 +9143,15 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 2) void k_pp_skeleton_fast(
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
                 uint32_t close_rel = UINT32_MAX;
                 int nbal = pp_scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, close_rel);
-                if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 49152u) {
+                if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 65536u) {
                     emit_chunk(fr.file_id, fr.data_off + rel_s, close_rel, line_s, CHK_CONT_PREV, UINT32_MAX);
                     my_chunks[cont_leader].epoch = lst.epoch;
                     cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0;
                     for (uint32_t p = rel_s; p < rel_s + close_rel; p++) if (fdata[p] == '\n') line_s++;
                     rel_s += close_rel;
-                    cur_did = UINT32_MAX; gflags = 0;
+                    cur_did = UINT32_MAX; gflags = before_cond_dir ? GAP_UNBAL_OPEN_PAREN : 0;
                     if (rel_s >= rel_e) return;
-                } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 49152u) {
+                } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 65536u) {
                     emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, CHK_CONT_PREV, UINT32_MAX);
                     my_chunks[cont_leader].epoch = lst.epoch;
                     cont_pbal = nbal;
@@ -8912,7 +9171,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 2) void k_pp_skeleton_fast(
             if (before_cond_dir && cont_pbal == 0 && nchunks > prev_nc && ((gflags & GAP_UNBAL_OPEN_PAREN) != 0)) {
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
                 PpChunk& lc = my_chunks[nchunks - 1];
-                if (lc.src_len > 0 && lc.src_len <= 49152u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
+                if (lc.src_len > 0 && lc.src_len <= 65536u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
                     int b = (int)(gflags >> 4);
                     if (b == 0 || b >= 15) {
                         uint32_t dummy_close = UINT32_MAX;
@@ -11252,6 +11511,9 @@ __global__ GPUCC_LAUNCH_BOUNDS(1, 16) void k_pp_expand_misses(
                     ectx.ccache = nullptr;
                     ectx.cc_text = nullptr;
                     ectx.root_out_buf = nullptr;
+                    ectx.used_dynamic_builtin = false;
+                    ectx.used_noncacheable_builtin = false;
+                    ectx.counter_seq = 0u;
                     out = PpOutBuf{d_stage_buf + soff, exact - 1u, 0, false};
                     final_src = d_stage_buf + soff;
                 } else {
@@ -11262,7 +11524,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(1, 16) void k_pp_expand_misses(
         }
 
         if (claim_fill) {
-            bool ok = (dlog && !dlog->overflow && !out.overflow && out.len > 0 && out.len <= 1048576u);
+            bool ok = (dlog && !dlog->overflow && !out.overflow && !ectx.used_noncacheable_builtin && out.len > 0 && out.len <= 1048576u);
             if (ok) {
                 uint32_t h_off = atomicAdd(hc.buf_bump, (out.len + 15u) & ~15u);
                 uint32_t d_off = (dlog->cnt > 0) ? atomicAdd(hc.deps_bump, dlog->cnt) : 0u;
@@ -11583,7 +11845,7 @@ struct GpuPpCache {
     PpDevBuf gap_sub_cnt, gap_sub_off, vfs_subchunks;
     PpDevBuf gtile_cnt, gtile_off, gtile_desc, gtile_scan, gtile_pbal, ggap_meta, gtile_ccnt, gtile_coff, gtile_cuts, gflat_cuts;
     PpDevBuf vmd_defs, vmd_params, vmd_text, vmd_nr_segs, global_bloom, undef_bloom, mut_bloom, heavy_bloom, heavy_bloom2, sheavy_bloom, predef_ids, if_bc;
-    PpDevBuf tmpl_hash, tmpl_macros, tmpl_bloom, tmpl_once, tmpl_state, tmpl_pp_buf;
+    PpDevBuf tmpl_hash, tmpl_macros, tmpl_bloom, tmpl_once, tmpl_counter, tmpl_state, tmpl_pp_buf;
     // Persistent ftlc-style Pass-1 per-header macro-batch replay cache
     PpDevBuf p1_hdr_state, p1_hdr_meta, p1_hdr_acts, p1_hdr_deps, p1_hdr_bumps;
     uint32_t p1_hdr_acts_cap = 0;
@@ -11602,7 +11864,7 @@ struct GpuPpCache {
     uint32_t hcache_buf_cap  = 0;
 
     // Reusable per-wave buffers (0 per-wave cudaMalloc/cudaFree!)
-    PpDevBuf all_hash, all_macros, all_bloom, all_once, states;
+    PpDevBuf all_hash, all_macros, all_bloom, all_once, all_counters, states;
     PpDevBuf skel_scr, raw_chunks, tu_ccnt, tu_coff, raw_flat_chunks, split_cnt, split_off, giant_rids, tu_ccnt_final, tu_coff_final, flat_chunks;
     PpDevBuf tiles, miss_cids, dedup_ht, heavy_cids, uniq_cids, dup_cids, rem_cids, cout_len, cout_off, stage_off, stage_buf, exp_scr, worker_out, exp_ccache, exp_cc_text;
     PpDevBuf tu_mcnt, tu_hcnt, tu_moff, tu_hoff, tu_hpos, tu_upos, sorted_cids;
@@ -11632,14 +11894,14 @@ struct GpuPpCache {
         vmd_defs.release(); vmd_params.release(); vmd_text.release(); vmd_nr_segs.release();
         global_bloom.release(); undef_bloom.release(); mut_bloom.release(); heavy_bloom.release(); heavy_bloom2.release(); sheavy_bloom.release(); predef_ids.release(); if_bc.release();
         tmpl_hash.release(); tmpl_macros.release(); tmpl_bloom.release();
-        tmpl_once.release(); tmpl_state.release(); tmpl_pp_buf.release();
+        tmpl_once.release(); tmpl_counter.release(); tmpl_state.release(); tmpl_pp_buf.release();
         p1_hdr_state.release(); p1_hdr_meta.release(); p1_hdr_acts.release(); p1_hdr_deps.release(); p1_hdr_bumps.release();
         if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release();
         num_pch_states = 0;
         pch_hash.release(); pch_macros.release(); pch_bloom.release(); pch_once.release(); pch_states.release();
         hcache_state.release(); hcache_meta.release(); hcache_deps.release();
         hcache_buf.release(); hcache_bumps.release();
-        all_hash.release(); all_macros.release(); all_bloom.release(); all_once.release(); states.release();
+        all_hash.release(); all_macros.release(); all_bloom.release(); all_once.release(); all_counters.release(); states.release();
         skel_scr.release(); raw_chunks.release(); tu_ccnt.release(); tu_coff.release();
         raw_flat_chunks.release(); split_cnt.release(); split_off.release(); giant_rids.release();
         tu_ccnt_final.release(); tu_coff_final.release(); flat_chunks.release();
@@ -11915,10 +12177,12 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     PpMacroVer* d_tmacros = C.tmpl_macros.ensure<PpMacroVer>(tmpl_max_macros);
     uint32_t*   d_tbloom  = C.tmpl_bloom.ensure<uint32_t>(PP_BLOOM_WORDS);
     uint32_t*   d_tonce   = C.tmpl_once.ensure<uint32_t>(once_words);
+    uint32_t*   d_tcnt    = C.tmpl_counter.ensure<uint32_t>(1);
     PpTuState*  d_tstate  = C.tmpl_state.ensure<PpTuState>(1);
     CUDA_CHECK(cudaMemset(d_thash,  0xFF, want_hash_cap * sizeof(uint16_t)));
     CUDA_CHECK(cudaMemset(d_tbloom, 0,    PP_BLOOM_WORDS * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_tonce,  0,    once_words * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemset(d_tcnt,   0,    sizeof(uint32_t)));
 
     PpTuState h_ts{};
     h_ts.hash_head   = d_thash;
@@ -11927,6 +12191,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     h_ts.max_macros  = tmpl_max_macros;
     h_ts.bloom       = d_tbloom;
     h_ts.pragma_once = d_tonce;
+    h_ts.counter     = d_tcnt;
     CUDA_CHECK(cudaMemcpy(d_tstate, &h_ts, sizeof(PpTuState), cudaMemcpyHostToDevice));
 
     uint32_t* d_tmpl_fids = nullptr;
@@ -12126,6 +12391,7 @@ inline void run_gpu_preprocessor(
     PpMacroVer* d_all_macros = C.all_macros.ensure<PpMacroVer>((size_t)num_tus * max_macros_per_tu);
     uint32_t*   d_all_bloom  = C.all_bloom.ensure<uint32_t>((size_t)num_tus * PP_BLOOM_WORDS);
     uint32_t*   d_all_once   = C.all_once.ensure<uint32_t>((size_t)num_tus * once_words);
+    uint32_t*   d_all_cnt    = C.all_counters.ensure<uint32_t>(num_tus);
     PpTuState*  d_states     = C.states.ensure<PpTuState>(num_tus);
     char*       d_skel_scr   = C.skel_scr.ensure<char>((size_t)skel_workers * skel_scratch_sz);
     PpChunk*    d_raw_chunks = C.raw_chunks.ensure<PpChunk>((size_t)num_tus * max_chunks_per_tu);
@@ -12133,6 +12399,7 @@ inline void run_gpu_preprocessor(
     uint32_t*   d_tu_coff    = C.tu_coff.ensure<uint32_t>(num_tus + 1);
     uint32_t*   d_cnts       = C.counters.ensure<uint32_t>(20);
 
+    CUDA_CHECK(cudaMemset(d_all_cnt, 0, num_tus * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_tu_ccnt, 0, (num_tus + 1) * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_cnts + 5, 0, 15 * sizeof(uint32_t)));
 
@@ -12146,6 +12413,7 @@ inline void run_gpu_preprocessor(
         s.max_macros  = max_macros_per_tu;
         s.bloom       = d_all_bloom  + (size_t)t * PP_BLOOM_WORDS;
         s.pragma_once = d_all_once   + (size_t)t * once_words;
+        s.counter     = d_all_cnt    + t;
     }
     CUDA_CHECK(cudaMemcpy(d_states, h_states.data(), sizeof(PpTuState) * num_tus, cudaMemcpyHostToDevice));
 
@@ -12585,12 +12853,14 @@ inline void run_gpu_pp_refresh_pch_states(
     PpMacroVer* d_all_macros = C.all_macros.ensure<PpMacroVer>((size_t)num_pchs * max_macros_per_tu);
     uint32_t*   d_all_bloom  = C.all_bloom.ensure<uint32_t>((size_t)num_pchs * PP_BLOOM_WORDS);
     uint32_t*   d_all_once   = C.all_once.ensure<uint32_t>((size_t)num_pchs * once_words);
+    uint32_t*   d_all_cnt    = C.all_counters.ensure<uint32_t>(num_pchs);
     PpTuState*  d_states     = C.states.ensure<PpTuState>(num_pchs);
     char*       d_skel_scr   = C.skel_scr.ensure<char>((size_t)num_pchs * skel_scratch_sz);
     PpChunk*    d_raw_chunks = C.raw_chunks.ensure<PpChunk>((size_t)num_pchs * max_chunks_per_tu);
     uint32_t*   d_tu_ccnt    = C.tu_ccnt.ensure<uint32_t>(num_pchs + 1);
     uint32_t*   d_cnts       = C.counters.ensure<uint32_t>(20);
 
+    CUDA_CHECK(cudaMemset(d_all_cnt, 0, num_pchs * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_tu_ccnt, 0, (num_pchs + 1) * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_cnts + 5, 0, 15 * sizeof(uint32_t)));
 
@@ -12604,6 +12874,7 @@ inline void run_gpu_pp_refresh_pch_states(
         s.max_macros  = max_macros_per_tu;
         s.bloom       = d_all_bloom  + (size_t)t * PP_BLOOM_WORDS;
         s.pragma_once = d_all_once   + (size_t)t * once_words;
+        s.counter     = d_all_cnt    + t;
     }
     CUDA_CHECK(cudaMemcpy(d_states, h_states.data(), sizeof(PpTuState) * num_pchs, cudaMemcpyHostToDevice));
 

@@ -73,6 +73,9 @@ test: all
 	./build/gpucc -D__GNUC__=13 -DTEST_KERNEL_MODEL_IF_MERGE -funsigned-char -fno-PIE -c tests/kernel_features_test.c -o build/test_kernel_features_km.o && $(CC) -no-pie build/test_kernel_features_km.o -o build/test_kernel_features_km && ./build/test_kernel_features_km
 	@echo "==> Running inline asm torture suite..."
 	./build/gpucc tests/asm_torture.c -o build/test_asm_torture && ./build/test_asm_torture
+	@echo "==> Running hardening flags regression suite..."
+	./build/gpucc -DHARDENING_KM_ONLY -mcmodel=kernel -fno-PIE -fcf-protection=branch -mindirect-branch=thunk-extern -mfunction-return=thunk-extern -mharden-sls=all -fstack-protector-strong -mstack-protector-guard=tls -mstack-protector-guard-reg=gs -mstack-protector-guard-symbol=__ref_stack_chk_guard -c tests/hardening_test.c -o build/test_hardening_km.o
+	./build/gpucc -fstack-protector-strong -fcf-protection=branch -mharden-sls=all tests/hardening_test.c -o build/test_hardening_rt && ./build/test_hardening_rt
 	@echo "==> All test suites passed!"
 
 clean:

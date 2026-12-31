@@ -154,6 +154,10 @@ struct SymRec {
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
+    uint8_t  is_noreturn;   // _Noreturn / __attribute__((noreturn))
+    uint8_t  is_always_inline; // __attribute__((always_inline))
+    uint8_t  is_nocf_check; // __attribute__((nocf_check))
+    uint8_t  is_no_ssp;     // __attribute__((no_stack_protector))
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
     uint32_t sym_size;      // byte size of defined function symbol (st_size)
@@ -256,6 +260,12 @@ struct TuEnv {
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
+    int32_t         sym_ret_thunk;
+    int32_t         sym_ind_thunk_r10;
+    int32_t         sym_ind_thunk_rax;
+    int32_t         sym_ssp_fail;
+    int32_t         sym_ssp_guard;
+    uint32_t        data_overflow;  // bit 0 = .rodata overflow, bit 1 = .data overflow
 };
 
 // ============================================================
@@ -689,25 +699,35 @@ __device__ inline int32_t tu_add_sym(
 }
 
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
-__device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
+__device__ inline uint32_t tu_alloc_aligned(
+    uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded,
+    uint32_t* ovf_ptr = nullptr, uint32_t ovf_bit = 0u) {
     if (align == 0) align = 1u;
     uint32_t padded = (bytes + align - 1u) & ~(align - 1u);
     if (padded == 0) padded = align;
+    auto record_ovf = [&]() {
+        if (ovf_ptr && ovf_bit) {
+            if (single_threaded) *ovf_ptr |= ovf_bit;
+            else atomicOr(ovf_ptr, ovf_bit);
+        }
+    };
     if (single_threaded) {
         uint32_t off = (*size_ptr + align - 1u) & ~(align - 1u);
-        if (off + padded > cap) return 0;
+        if (off + padded > cap) { record_ovf(); return 0; }
         *size_ptr = off + padded;
         return off;
     }
     if (align <= 1u) {
         uint32_t off = atomicAdd(size_ptr, padded);
-        return (off + padded <= cap) ? off : 0;
+        if (off + padded <= cap) return off;
+        record_ovf();
+        return 0;
     }
     uint32_t old = *size_ptr;
     while (true) {
         uint32_t off = (old + align - 1u) & ~(align - 1u);
         uint32_t nxt = off + padded;
-        if (nxt > cap) return 0;
+        if (nxt > cap) { record_ovf(); return 0; }
         uint32_t prev = atomicCAS(size_ptr, old, nxt);
         if (prev == old) return off;
         old = prev;
@@ -715,15 +735,26 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
 }
 
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0, &env.data_overflow, 1u);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0, &env.data_overflow, 2u);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
+}
+
+__device__ __forceinline__ uint8_t* tu_sec_buf(TuEnv& env, uint8_t sec, uint32_t& cap) {
+    if (sec == SEC_RODATA) { cap = env.rodata_cap; return env.rodata; }
+    cap = env.data_cap;
+    return env.data;
+}
+
+__device__ inline uint32_t tu_alloc_sec_data(TuEnv& env, uint8_t sec, uint32_t bytes, uint32_t align) {
+    if (sec == SEC_RODATA) return tu_alloc_rodata(env, bytes, align);
+    return tu_alloc_data(env, bytes, align);
 }
 
 __device__ inline uint32_t tu_alloc_asm_text(TuEnv& env, uint32_t bytes) {

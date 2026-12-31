@@ -156,6 +156,18 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
+        else if (a == "-fcf-protection=branch" || a == "-fcf-protection=full") { opt.compile_flags |= CF_IBT; }
+        else if (a == "-fcf-protection=none") { opt.compile_flags &= ~CF_IBT; }
+        else if (a == "-mindirect-branch=thunk-extern" || a == "-mindirect-branch=thunk") { opt.compile_flags |= CF_RETPOLINE; }
+        else if (a == "-mindirect-branch=keep") { opt.compile_flags &= ~CF_RETPOLINE; }
+        else if (a == "-mfunction-return=thunk-extern" || a == "-mfunction-return=thunk") { opt.compile_flags |= CF_RETHUNK; }
+        else if (a == "-mfunction-return=keep") { opt.compile_flags &= ~CF_RETHUNK; }
+        else if (a == "-mharden-sls=all" || a == "-mharden-sls=return" || a == "-mharden-sls=indirect-jmp") { opt.compile_flags |= CF_SLS; }
+        else if (a == "-mharden-sls=none") { opt.compile_flags &= ~CF_SLS; }
+        else if (a == "-fstack-protector-strong" || a == "-fstack-protector-all" || a == "-fstack-protector") { opt.compile_flags |= CF_STACK_PROTECTOR; }
+        else if (a == "-fno-stack-protector") { opt.compile_flags &= ~(CF_STACK_PROTECTOR | CF_SSP_GS); }
+        else if (a == "-mstack-protector-guard-reg=gs") { opt.compile_flags |= CF_SSP_GS; }
+        else if (a == "-mstack-protector-guard=global" || a == "-mstack-protector-guard-reg=fs") { opt.compile_flags &= ~CF_SSP_GS; }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
         else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
@@ -235,16 +247,18 @@ struct DaemonState {
     }
 
     void release_big_gpu_pools_if_low_vram(size_t num_tus) {
-        if (num_tus < 256 && last_big_tus < 256) return;
+        if (num_tus < 32 && last_big_tus < 32) return;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
         // Keep VRAM pools 100% hot across repeated runs of the same project!
-        // Only release pools if switching between different giant projects (or critically low VRAM < 512 MiB).
-        bool same_giant = (num_tus >= 256 && num_tus == last_big_tus);
-        bool switching_giant = (num_tus >= 256 && last_big_tus >= 256 && num_tus != last_big_tus && free_b < (12ULL << 30));
-        bool critical_low = (!same_giant && num_tus >= 256 && free_b < (4ULL << 30)) ||
-                            (!same_giant && free_b < (512ULL << 20)) ||
-                            (free_b < (64ULL << 20));
+        // Release pools when switching heavy batch sizes or when free VRAM falls below safety headroom.
+        bool same_giant = (num_tus >= 128 && num_tus == last_big_tus);
+        bool switching_giant = (num_tus >= 128 && last_big_tus >= 128 && num_tus != last_big_tus && free_b < (total_b / 2));
+        size_t head64 = total_b / 4;
+        if (head64 > (4ULL << 30)) head64 = (4ULL << 30);
+        bool critical_low = (free_b < (64ULL << 20)) ||
+                            (!same_giant && num_tus >= 64 && free_b < head64) ||
+                            (!same_giant && free_b < (1536ULL << 20));
         if (switching_giant || critical_low) {
             if (ts.d_src) cudaFree(ts.d_src);
             if (ts.d_kind) {
@@ -257,7 +271,7 @@ struct DaemonState {
             gpu_arch_d_release_pool();
             gpu_frontend_release_cache();
         }
-        if (num_tus >= 256) last_big_tus = num_tus;
+        if (num_tus >= 128) last_big_tus = num_tus;
     }
 
     TuDesc* ensure_d_tus(size_t n) {
@@ -1187,7 +1201,8 @@ static int run_daemon_server(const std::string& sock_path) {
 
     static const char* ENV_KEYS[] = {
         "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-        "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
+        "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS",
+        "GPUCC_AS", "GPUCC_STACK_SIZE"
     };
 
     while (true) {

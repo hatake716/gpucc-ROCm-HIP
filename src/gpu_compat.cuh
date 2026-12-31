@@ -180,11 +180,30 @@ __device__ __forceinline__ T __shfl_xor_sync(uint32_t, T var, int laneMask, int 
 }
 
 __device__ __forceinline__ void __nanosleep(unsigned int ns) {
-    uint32_t iters = (ns >> 10) + 1u;
-    if (iters > 16u) iters = 16u;
-    for (uint32_t i = 0u; i < iters; i++) {
-        __builtin_amdgcn_s_sleep(15);
+    // RDNA3 ISA Sec. 5.1 Table 13 & Sec. 16.5: S_SLEEP takes a 7-bit SIMM16 (0..127),
+    // sleeping ~64*SIMM16 clocks per instruction (~8128 clocks max for SIMM16=127).
+    if (ns <= 1024u) {
+        __builtin_amdgcn_s_sleep(16);
+    } else if (ns <= 4096u) {
+        __builtin_amdgcn_s_sleep(64);
+    } else {
+        uint32_t iters = (ns >> 13) + 1u;
+        if (iters > 4u) iters = 4u;
+        for (uint32_t i = 0u; i < iters; i++) {
+            __builtin_amdgcn_s_sleep(127);
+        }
     }
+}
+
+__device__ __forceinline__ uint64_t gpu_wall_clock64() {
+    // RDNA3 ISA Sec. 3.4.10: S_SENDMSG_RTN_B64 ..., REALTIME + S_WAITCNT lgkmcnt(0)
+    // provides a 64-bit monotonic cross-SIMD 100 MHz clock without 20-bit wraparound.
+    return (uint64_t)wall_clock64();
+}
+
+__device__ __forceinline__ uint64_t gpu_cycle_delta(uint64_t now, uint64_t start) {
+    // RDNA3 ISA Sec. 3.4.10: SHADER_CYCLES (`clock64()`) is a 20-bit counter [0..0xFFFFF].
+    return (now - start) & 0xFFFFFULL;
 }
 
 template <typename T>
@@ -198,7 +217,9 @@ __device__ __forceinline__ T gpu_load_acquire_agent(const T* p) {
 }
 
 __device__ __forceinline__ void gpu_inv_scalar_cache() {
-    __builtin_amdgcn_s_dcache_inv();
+    // RDNA3 ISA Sec. 8.3 & Sec. 16.5: S_DCACHE_INV increments LGKMcnt;
+    // completion requires waiting for LGKMcnt == 0 before subsequent SMEM reads.
+    asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
 }
 
 __device__ __forceinline__ uint32_t gpu_atomic_or_release_agent(uint32_t* p, uint32_t v) {
@@ -206,7 +227,17 @@ __device__ __forceinline__ uint32_t gpu_atomic_or_release_agent(uint32_t* p, uin
 }
 
 __device__ __forceinline__ uint32_t gpu_get_smid() {
-#ifdef __AMDGCN_CUMODE__
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__)
+    // RDNA3 ISA Sec. 3.4.8 Table 10 (HW_ID1=23): WGP_ID[13:10], SA_ID[16], SE_ID[20:18].
+    // Extract bits [20:10] (11 bits) in one S_GETREG_B32 and pack SE(3b)|SA(1b)|WGP(3b) into [0..127].
+    uint32_t bits = __builtin_amdgcn_s_getreg(23u | (10u << 6) | ((11u - 1u) << 11));
+    uint32_t wgp = bits & 7u;
+    uint32_t sa  = (bits >> 6) & 1u;
+    uint32_t se  = (bits >> 8) & 7u;
+    return (se << 4) | (sa << 3) | wgp;
+#elif defined(__AMDGCN_CUMODE__)
     // In CU mode on GFX11, bit 0 is cu_id; shifting right by 1 maps each WGP uniquely into [0..127].
     return (__smid() >> 1) & 127u;
 #else
@@ -228,6 +259,14 @@ __device__ __forceinline__ void gpu_warp_loop_barrier() {
 #define GPUCC_LAUNCH_BOUNDS(thr, min_blks) __launch_bounds__(thr, min_blks)
 
 __device__ __forceinline__ void gpu_warp_loop_barrier() {}
+
+__device__ __forceinline__ uint64_t gpu_wall_clock64() {
+    return clock64();
+}
+
+__device__ __forceinline__ uint64_t gpu_cycle_delta(uint64_t now, uint64_t start) {
+    return now - start;
+}
 
 template <typename T>
 __device__ __forceinline__ T gpu_load_relaxed_agent(const T* p) {

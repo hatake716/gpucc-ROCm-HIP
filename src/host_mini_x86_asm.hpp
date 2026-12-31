@@ -371,6 +371,8 @@ struct HostX64Enc {
     }
 
     inline void ud2() { emit8(0x0F); emit8(0x0B); }
+    inline void endbr64() { emit8(0xF3); emit8(0x0F); emit8(0x1E); emit8(0xFA); }
+    inline void int3() { emit8(0xCC); }
     inline void ret() { emit8(0xC3); }
     inline void leave() { emit8(0xC9); }
     inline void push(uint8_t r) { if (r >= 8) emit8(0x41); emit8(0x50 + (r & 7)); }
@@ -420,6 +422,11 @@ struct HostX64Enc {
         add_reloc(pos(), sym_idx, R_X86_64_32S, 0);
         emit32(0);
     }
+    inline void mov_rip_rm64(uint8_t d, int32_t sym_idx) {
+        rex(true, d, 0, 0); emit8(0x8B); modrm(0, d, 5);
+        add_reloc(pos(), sym_idx, R_X86_64_PC32, -4);
+        emit32(0);
+    }
     inline void alu_rr64(uint8_t op, uint8_t d, uint8_t s) { rex(true, s, 0, d); emit8(op); modrm(3, s, d); }
     inline void alu_rr32(uint8_t op, uint8_t d, uint8_t s) { rex(false, s, 0, d); emit8(op); modrm(3, s, d); }
     inline void alu_ri64(uint8_t ext, uint8_t d, int32_t imm) {
@@ -458,6 +465,11 @@ struct HostX64Enc {
     }
     inline void call_sym(int32_t sym_idx) {
         emit8(0xE8);
+        add_reloc(pos(), sym_idx, R_X86_64_PLT32, -4);
+        emit32(0);
+    }
+    inline void jmp_sym(int32_t sym_idx) {
+        emit8(0xE9);
         add_reloc(pos(), sym_idx, R_X86_64_PLT32, -4);
         emit32(0);
     }

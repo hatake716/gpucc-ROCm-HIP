@@ -169,7 +169,11 @@ static inline void emit_ir_func_body(
         switch (o.op) {
             case IR_NOP: case IR_ASM_BARRIER: break;
             case IR_UD2: out.append("\tud2\n", 5); break;
-            case IR_RET: out.append("\tret\n", 5); break;
+            case IR_ENDBR64: out.append("\tendbr64\n", 9); break;
+            case IR_RET:
+                out.append("\tret\n", 5);
+                if (o.r2) out.append("\tint3\n", 6);
+                break;
             case IR_RAW_BYTES:
                 if (o.r1 > 0) {
                     out.append("\t.byte ", 7);
@@ -254,6 +258,17 @@ static inline void emit_ir_func_body(
             case IR_MOV_SYM_32S:
                 out.append("\tmovq $", 7); append_sym(out, o.imm); out.append(", ", 2); out.append(reg64(o.r1)); out.push_back('\n');
                 break;
+            case IR_MOV_RIP_RM64: {
+                uint8_t seg = (o.flags >> 4) & 3u;
+                out.append("\tmovq ", 6);
+                if (seg == 1) out.append("%gs:", 4);
+                else if (seg == 2) out.append("%fs:", 4);
+                append_sym(out, o.imm);
+                out.append("(%rip), ", 8);
+                out.append(reg64(o.r1));
+                out.push_back('\n');
+                break;
+            }
             case IR_ADD_RR64:  app_rr("addq",  reg64(o.r2), reg64(o.r1)); break;
             case IR_SUB_RR64:  app_rr("subq",  reg64(o.r2), reg64(o.r1)); break;
             case IR_AND_RR64:  app_rr("andq",  reg64(o.r2), reg64(o.r1)); break;
@@ -325,8 +340,15 @@ static inline void emit_ir_func_body(
                 break;
             }
             case IR_CALL_SYM: out.append("\tcall ", 6); append_sym(out, o.imm); out.push_back('\n'); break;
+            case IR_JMP_SYM:
+                out.append("\tjmp ", 5); append_sym(out, o.imm); out.push_back('\n');
+                if (o.r2) out.append("\tint3\n", 6);
+                break;
             case IR_CALL_R64: out.append("\tcall *", 7); out.append(reg64(o.r1)); out.push_back('\n'); break;
-            case IR_JMP_R64:  out.append("\tjmp *", 6); out.append(reg64(o.r1)); out.push_back('\n'); break;
+            case IR_JMP_R64:
+                out.append("\tjmp *", 6); out.append(reg64(o.r1)); out.push_back('\n');
+                if (o.r2) out.append("\tint3\n", 6);
+                break;
             case IR_REP_MOVSB: out.append("\trep movsb\n", 11); break;
             case IR_REP_STOSB: out.append("\trep stosb\n", 11); break;
             case IR_BSWAP32: app_u1("bswapl", reg32(o.r1)); break;
@@ -376,6 +398,7 @@ static inline void emit_ir_func_body(
                     out.push_back('_');
                     append_clabel(out, o.imm);
                     out.append(":\n", 2);
+                    if (compile_flags & CF_IBT) out.append("\tendbr64\n", 9);
                 }
                 break;
             case IR_INLINE_ASM:
@@ -615,9 +638,19 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
             out.push_back('\n');
         }
     }
-    if (!ti.rodata.empty()) {
-        out.append("\t.section .rodata,\"a\",@progbits\n\t.p2align 4\n.Lrodata_base:\n");
-        emit_bytes_gas(out, ti.rodata.data(), (uint32_t)ti.rodata.size());
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> rlabels;
+        for (uint32_t i = 0; i < ti.syms.size(); i++) {
+            const SymRec& s = ti.syms[i];
+            if (s.kind == SYM_VAR && s.is_defined && !s.is_alias && s.linkage != LINK_LOCAL && s.section == SEC_RODATA)
+                rlabels.push_back({(uint32_t)s.val, i});
+        }
+        std::vector<RelocRec> rrels;
+        for (const auto& rr : ti.data_relocs) if (rr.type != 0 && rr.src_sec == SEC_RODATA) rrels.push_back(rr);
+        if (!ti.rodata.empty() || !rlabels.empty()) {
+            out.append("\t.section .rodata,\"a\",@progbits\n\t.p2align 4\n.Lrodata_base:\n");
+            emit_data_section_body(out, ti, h_src, ti.rodata.data(), (uint32_t)ti.rodata.size(), rlabels, rrels);
+        }
     }
     {
         std::vector<std::pair<uint32_t, uint32_t>> dlabels;
@@ -627,7 +660,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
                 dlabels.push_back({(uint32_t)s.val, i});
         }
         std::vector<RelocRec> drels;
-        for (const auto& rr : ti.data_relocs) if (rr.src_sec < SEC_FIRST_CUSTOM) drels.push_back(rr);
+        for (const auto& rr : ti.data_relocs) if (rr.type != 0 && rr.src_sec == SEC_DATA) drels.push_back(rr);
         if (!ti.data.empty() || !dlabels.empty()) {
             out.append("\t.section .data,\"aw\",@progbits\n\t.p2align 4\n.Ldata_base:\n");
             emit_data_section_body(out, ti, h_src, ti.data.data(), (uint32_t)ti.data.size(), dlabels, drels);
@@ -689,7 +722,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
                     memcpy(sec_buf.data() + it.sec_off, ti.data.data() + it.data_off, it.size);
             }
             for (auto rr : ti.data_relocs) {
-                if (rr.src_sec == SEC_FIRST_CUSTOM + c) {
+                if (rr.type != 0 && rr.src_sec == SEC_FIRST_CUSTOM + c) {
                     for (const auto& it : my_items) {
                         if (it.data_off != UINT32_MAX && rr.offset >= it.data_off && rr.offset < it.data_off + it.size) {
                             rr.offset = it.sec_off + (rr.offset - it.data_off); break;
@@ -920,14 +953,16 @@ static inline bool assemble_mini_funcs_inproc(
                         gsym.push_back('_');
                         gsym.append(cname.data(), cname.size());
                         elf.define_label_sym(gsym, sec_idx, enc.pos());
+                        if (sl.compile_flags & CF_IBT) enc.endbr64();
                     }
                     break;
                 }
                 case IR_RAW_BYTES:
                     for (uint8_t k = 0; k < o.r1; k++) enc.emit8((uint8_t)(o.imm >> (k * 8)));
                     break;
+                case IR_ENDBR64: enc.endbr64(); break;
                 case IR_UD2: enc.ud2(); break;
-                case IR_RET: enc.ret(); break;
+                case IR_RET: enc.ret(); if (o.r2) enc.int3(); break;
                 case IR_LEAVE:
                     if (fd.used_callee_mask) {
                         int slot = 0;
@@ -1004,6 +1039,12 @@ static inline bool assemble_mini_funcs_inproc(
                     enc.mov_sym_32s(o.r1, sid);
                     break;
                 }
+                case IR_MOV_RIP_RM64: {
+                    uint8_t sg = (o.flags >> 4) & 3u;
+                    if (sg) enc.set_next_seg(sg);
+                    enc.mov_rip_rm64(o.r1, elf.intern_sym(sv_from_packed(o.imm)));
+                    break;
+                }
                 case IR_ADD_RR64:  enc.alu_rr64(0x01, o.r1, o.r2); break;
                 case IR_SUB_RR64:  enc.alu_rr64(0x29, o.r1, o.r2); break;
                 case IR_AND_RR64:  enc.alu_rr64(0x21, o.r1, o.r2); break;
@@ -1057,8 +1098,9 @@ static inline bool assemble_mini_funcs_inproc(
                 case IR_JMP:      enc.jmp_rel32(); break;
                 case IR_JCC:      enc.jcc_rel32(o.r1); break;
                 case IR_CALL_SYM: enc.call_sym(elf.intern_sym(sv_from_packed(o.imm))); break;
+                case IR_JMP_SYM:  enc.jmp_sym(elf.intern_sym(sv_from_packed(o.imm))); if (o.r2) enc.int3(); break;
                 case IR_CALL_R64: enc.call_r64(o.r1); break;
-                case IR_JMP_R64:  enc.jmp_r64(o.r1); break;
+                case IR_JMP_R64:  enc.jmp_r64(o.r1); if (o.r2) enc.int3(); break;
                 case IR_REP_MOVSB: enc.rep_movsb(); break;
                 case IR_REP_STOSB: enc.rep_stosb(); break;
                 case IR_BSWAP32:  enc.bswap32(o.r1); break;

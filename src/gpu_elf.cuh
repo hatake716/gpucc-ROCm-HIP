@@ -87,7 +87,7 @@ struct ElfOutputDesc {
     uint32_t text_off;          // offset of .text within TU's ELF buffer
     uint32_t relat_off;         // offset of .rela.text within TU's ELF buffer
     uint32_t has_cust_exec;     // non-zero if TU has functions in custom sections
-    uint32_t pad;
+    uint32_t rodata_reloc_count;
 };
 
 // ============================================================
@@ -291,6 +291,7 @@ static __global__ void k_elf_layout_tus(
     __shared__ uint32_t s_warp[8];
     __shared__ uint32_t s_text_off;
     __shared__ uint32_t s_trelocs;
+    __shared__ uint32_t s_rrelocs;
     __shared__ uint32_t s_drelocs;
     __shared__ uint32_t s_has_cust_exec;
     __shared__ uint32_t s_any_alias;
@@ -308,6 +309,7 @@ static __global__ void k_elf_layout_tus(
     if (tid == 0u) {
         s_text_off = 0u;
         s_trelocs = 0u;
+        s_rrelocs = 0u;
         s_drelocs = 0u;
         s_has_cust_exec = 0u;
         s_any_alias = 0u;
@@ -455,14 +457,13 @@ static __global__ void k_elf_layout_tus(
     }
     __syncthreads();
 
-    // 3. Count .rela.data vs custom section data relocs & map custom data reloc offsets!
+    // 3. Count .rela.rodata vs .rela.data vs custom section data relocs & map custom data reloc offsets!
     uint32_t ndr = env.num_data_relocs;
-    if (nc == 0u) {
-        if (tid == 0u) s_drelocs = ndr;
-    } else if (ndr > 0u) {
-        uint32_t my_dr = 0u;
+    if (ndr > 0u) {
+        uint32_t my_rr = 0u, my_dr = 0u;
         for (uint32_t r = tid; r < ndr; r += 256u) {
             RelocRec& rr = env.data_relocs[r];
+            if (rr.type == 0u) continue;
             if (rr.src_sec >= SEC_FIRST_CUSTOM && (uint32_t)(rr.src_sec - SEC_FIRST_CUSTOM) < nc) {
                 uint8_t cidx = rr.src_sec - SEC_FIRST_CUSTOM;
                 atomicAdd(&s_csec_reloc[cidx], 1u);
@@ -474,12 +475,18 @@ static __global__ void k_elf_layout_tus(
                         break;
                     }
                 }
+            } else if (rr.src_sec == SEC_RODATA) {
+                my_rr++;
             } else {
                 my_dr++;
             }
         }
+        uint32_t wrr = elf_warp_reduce_sum(my_rr);
         uint32_t wdr = elf_warp_reduce_sum(my_dr);
-        if ((tid & 31u) == 0u && wdr > 0u) atomicAdd(&s_drelocs, wdr);
+        if ((tid & 31u) == 0u) {
+            if (wrr > 0u) atomicAdd(&s_rrelocs, wrr);
+            if (wdr > 0u) atomicAdd(&s_drelocs, wdr);
+        }
     }
     __syncthreads();
 
@@ -510,7 +517,7 @@ static __global__ void k_elf_layout_tus(
     }
     for (uint32_t r = tid; r < ndr; r += 256u) {
         const RelocRec& rr = env.data_relocs[r];
-        if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
+        if (rr.type != 0u && rr.target_kind == REL_SYM && rr.target_id < nsyms) {
             atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 32u);
         }
     }
@@ -600,12 +607,13 @@ static __global__ void k_elf_layout_tus(
     if (tid == 0u) {
         uint32_t text_off   = s_text_off;
         uint32_t trelocs    = s_trelocs;
+        uint32_t rrelocs    = s_rrelocs;
         uint32_t drelocs    = s_drelocs;
         uint32_t n_local    = 5u + nc + s_tot_loc;
         uint32_t n_elf_syms = n_local + s_tot_glb;
         uint32_t strtab_sz  = 1u + s_tot_str;
 
-        uint32_t shstr_sz = 90u;
+        uint32_t shstr_sz = 103u;
         uint32_t n_crelas = 0u;
         for (uint32_t c = 0u; c < nc; c++) {
             shstr_sz += env.custom_secs[c].name_len + 1u;
@@ -614,7 +622,7 @@ static __global__ void k_elf_layout_tus(
                 shstr_sz += 5u + env.custom_secs[c].name_len + 1u;
             }
         }
-        uint32_t num_elf_secs = 11u + nc + n_crelas;
+        uint32_t num_elf_secs = 12u + nc + n_crelas;
 
         auto align16 = [](uint32_t v) -> uint32_t { return (v + 15u) & ~15u; };
         uint32_t sz = sizeof(Elf64_Ehdr_Dev);
@@ -633,6 +641,7 @@ static __global__ void k_elf_layout_tus(
         sz = align16(sz) + n_elf_syms * (uint32_t)sizeof(Elf64_Sym_Dev);
         sz = align16(sz) + strtab_sz;
         sz = align16(sz) + trelocs * (uint32_t)sizeof(Elf64_Rela_Dev);
+        sz = align16(sz) + rrelocs * (uint32_t)sizeof(Elf64_Rela_Dev);
         sz = align16(sz) + drelocs * (uint32_t)sizeof(Elf64_Rela_Dev);
         for (uint32_t c = 0u; c < nc; c++) {
             if (s_csec_reloc[c] > 0u) {
@@ -643,20 +652,20 @@ static __global__ void k_elf_layout_tus(
         sz = align16(sz) + num_elf_secs * (uint32_t)sizeof(Elf64_Shdr_Dev);
 
         ElfOutputDesc desc{};
-        desc.out_off          = 0u;
-        desc.out_size         = sz;
-        desc.text_size        = text_off;
-        desc.text_reloc_count = trelocs;
-        desc.data_reloc_count = drelocs;
-        desc.sym_local_cnt    = n_local;
-        desc.sym_total_cnt    = n_elf_syms;
-        desc.strtab_size      = strtab_sz;
-        desc.text_off         = 0u;
-        desc.relat_off        = 0u;
-        desc.has_cust_exec    = s_has_cust_exec;
-        desc.pad              = 0u;
-        d_out[tu]             = desc;
-        d_tu_elf_sizes[tu]    = sz;
+        desc.out_off            = 0u;
+        desc.out_size           = sz;
+        desc.text_size          = text_off;
+        desc.text_reloc_count   = trelocs;
+        desc.data_reloc_count   = drelocs;
+        desc.sym_local_cnt      = n_local;
+        desc.sym_total_cnt      = n_elf_syms;
+        desc.strtab_size        = strtab_sz;
+        desc.text_off           = 0u;
+        desc.relat_off          = 0u;
+        desc.has_cust_exec      = s_has_cust_exec;
+        desc.rodata_reloc_count = rrelocs;
+        d_out[tu]               = desc;
+        d_tu_elf_sizes[tu]      = sz;
     }
 }
 
@@ -707,7 +716,7 @@ static __global__ void k_elf_emit_tus(
     __shared__ uint32_t s_crela_shname[MAX_CUSTOM_SECS_TU];
     __shared__ uint32_t s_crpos[MAX_CUSTOM_SECS_TU];
     __shared__ uint32_t s_symtab_off, s_strtab_off;
-    __shared__ uint32_t s_relat_off, s_relad_off, s_shstr_off, s_shdr_off;
+    __shared__ uint32_t s_relat_off, s_relaro_off, s_relad_off, s_shstr_off, s_shdr_off;
     // Scratch for rare custom data reloc chunks
     __shared__ uint8_t  s_dr_cidx[256];
     __shared__ uint32_t s_dr_pos[256];
@@ -718,6 +727,7 @@ static __global__ void k_elf_emit_tus(
     if (tid == 0u) {
         uint32_t text_sz    = eo.text_size;
         uint32_t trelocs    = eo.text_reloc_count;
+        uint32_t rrelocs    = eo.rodata_reloc_count;
         uint32_t drelocs    = eo.data_reloc_count;
         uint32_t n_local    = eo.sym_local_cnt;
         uint32_t n_total    = eo.sym_total_cnt;
@@ -727,9 +737,10 @@ static __global__ void k_elf_emit_tus(
         uint32_t sec_symtab = 5u + nc;
         uint32_t sec_strtab = 6u + nc;
         uint32_t sec_relat  = 7u + nc;
-        uint32_t sec_relad  = 8u + nc;
-        uint32_t sec_shstr  = 9u + nc;
-        uint32_t sec_gnustk = 10u + nc;
+        uint32_t sec_relaro = 8u + nc;
+        uint32_t sec_relad  = 9u + nc;
+        uint32_t sec_shstr  = 10u + nc;
+        uint32_t sec_gnustk = 11u + nc;
 
         uint32_t cur = sizeof(Elf64_Ehdr_Dev);
         s_text_off   = align16(cur); cur = s_text_off + text_sz;
@@ -751,6 +762,7 @@ static __global__ void k_elf_emit_tus(
         s_symtab_off = align16(cur); cur = s_symtab_off + symtab_sz;
         s_strtab_off = align16(cur); cur = s_strtab_off + strtab_sz;
         s_relat_off  = align16(cur); cur = s_relat_off  + trelocs * (uint32_t)sizeof(Elf64_Rela_Dev);
+        s_relaro_off = align16(cur); cur = s_relaro_off + rrelocs * (uint32_t)sizeof(Elf64_Rela_Dev);
         s_relad_off  = align16(cur); cur = s_relad_off  + drelocs * (uint32_t)sizeof(Elf64_Rela_Dev);
         uint32_t n_crelas = 0u;
         for (uint32_t c = 0u; c < nc; c++) {
@@ -764,7 +776,7 @@ static __global__ void k_elf_emit_tus(
         }
 
         s_shstr_off = align16(cur);
-        const char base_shstr[] = "\0.text\0.rodata\0.data\0.bss\0.symtab\0.strtab\0.rela.text\0.rela.data\0.shstrtab\0.note.GNU-stack";
+        const char base_shstr[] = "\0.text\0.rodata\0.data\0.bss\0.symtab\0.strtab\0.rela.text\0.rela.rodata\0.rela.data\0.shstrtab\0.note.GNU-stack";
         uint32_t shstr_pos = (uint32_t)sizeof(base_shstr);
         for (uint32_t k = 0u; k < shstr_pos; k++) out[s_shstr_off + k] = (uint8_t)base_shstr[k];
         for (uint32_t c = 0u; c < nc; c++) {
@@ -788,7 +800,7 @@ static __global__ void k_elf_emit_tus(
         d_out[tu].text_off  = s_text_off;
         d_out[tu].relat_off = s_relat_off;
 
-        uint32_t num_elf_secs = 11u + nc + n_crelas;
+        uint32_t num_elf_secs = 12u + nc + n_crelas;
 
         // Emit ELF64 Header
         Elf64_Ehdr_Dev* eh = (Elf64_Ehdr_Dev*)out;
@@ -819,11 +831,12 @@ static __global__ void k_elf_emit_tus(
         sh[sec_symtab] = {26, 2, 0,    0, s_symtab_off, symtab_sz, sec_strtab, n_local, 8, sizeof(Elf64_Sym_Dev)};
         sh[sec_strtab] = {34, 3, 0,    0, s_strtab_off, strtab_sz, 0, 0, 1, 0};
         sh[sec_relat]  = {42, 4, 0x40, 0, s_relat_off,  trelocs * (uint32_t)sizeof(Elf64_Rela_Dev), sec_symtab, ELF_SEC_TEXT, 8, sizeof(Elf64_Rela_Dev)};
-        sh[sec_relad]  = {53, 4, 0x40, 0, s_relad_off,  drelocs * (uint32_t)sizeof(Elf64_Rela_Dev), sec_symtab, ELF_SEC_DATA, 8, sizeof(Elf64_Rela_Dev)};
-        sh[sec_shstr]  = {64, 3, 0,    0, s_shstr_off,  shstr_pos, 0, 0, 1, 0};
-        sh[sec_gnustk] = {74, 1, 0,    0, s_shdr_off,   0,         0, 0, 1, 0};
+        sh[sec_relaro] = {53, 4, 0x40, 0, s_relaro_off, rrelocs * (uint32_t)sizeof(Elf64_Rela_Dev), sec_symtab, ELF_SEC_RODATA, 8, sizeof(Elf64_Rela_Dev)};
+        sh[sec_relad]  = {66, 4, 0x40, 0, s_relad_off,  drelocs * (uint32_t)sizeof(Elf64_Rela_Dev), sec_symtab, ELF_SEC_DATA, 8, sizeof(Elf64_Rela_Dev)};
+        sh[sec_shstr]  = {77, 3, 0,    0, s_shstr_off,  shstr_pos, 0, 0, 1, 0};
+        sh[sec_gnustk] = {87, 1, 0,    0, s_shdr_off,   0,         0, 0, 1, 0};
 
-        uint32_t rsec_idx = 11u + nc;
+        uint32_t rsec_idx = 12u + nc;
         for (uint32_t c = 0u; c < nc; c++) {
             if (env.custom_secs[c].reloc_cnt > 0u) {
                 sh[rsec_idx++] = {s_crela_shname[c], 4, 0x40, 0, s_crela_off[c],
@@ -980,36 +993,34 @@ static __global__ void k_elf_emit_tus(
         __syncthreads();
     }
 
-    // 4. 256-Thread Parallel .rela.data & Custom Data Section Relocations
+    // 4. 256-Thread Parallel .rela.rodata, .rela.data & Custom Data Section Relocations
     uint32_t ndr = env.num_data_relocs;
-    Elf64_Rela_Dev* rdata = (Elf64_Rela_Dev*)(out + s_relad_off);
-    if (nc == 0u) {
-        // Direct O(1) index parallel path (100% of zlib/SQLite/FFmpeg!)
-        for (uint32_t k = tid; k < ndr; k += 256u) {
-            const RelocRec rr = env.data_relocs[k];
-            uint32_t esym = 0u; int64_t add = 0;
-            elf_resolve_reloc(rr, sym_map, esym, add);
-            elf_write_rela_64(rdata, k, (uint64_t)rr.offset,
-                              ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
-        }
-    } else if (ndr > 0u) {
-        uint32_t rdpos = 0u;
+    Elf64_Rela_Dev* rrodata = (Elf64_Rela_Dev*)(out + s_relaro_off);
+    Elf64_Rela_Dev* rdata   = (Elf64_Rela_Dev*)(out + s_relad_off);
+    if (ndr > 0u) {
+        uint32_t rro_pos = 0u, rd_pos = 0u;
         for (uint32_t base = 0u; base < ndr; base += 256u) {
             uint32_t k = base + tid;
             uint8_t cidx = 0xFFu;
-            bool is_std = false;
+            bool is_ro = false, is_da = false;
             RelocRec rr{};
             if (k < ndr) {
                 rr = env.data_relocs[k];
-                if (rr.src_sec >= SEC_FIRST_CUSTOM && (uint32_t)(rr.src_sec - SEC_FIRST_CUSTOM) < nc) {
-                    cidx = rr.src_sec - SEC_FIRST_CUSTOM;
-                } else {
-                    is_std = true;
+                if (rr.type != 0u) {
+                    if (rr.src_sec >= SEC_FIRST_CUSTOM && (uint32_t)(rr.src_sec - SEC_FIRST_CUSTOM) < nc) {
+                        cidx = rr.src_sec - SEC_FIRST_CUSTOM;
+                    } else if (rr.src_sec == SEC_RODATA) {
+                        is_ro = true;
+                    } else {
+                        is_da = true;
+                    }
                 }
             }
             int any_cust = __syncthreads_or(cidx != 0xFFu);
-            uint32_t std_tot = 0u;
-            uint32_t std_ex = elf_block_exc_sum_256(is_std ? 1u : 0u, s_warp, std_tot);
+            uint32_t ro_tot = 0u, da_tot = 0u;
+            uint32_t ro_ex = elf_block_exc_sum_256(is_ro ? 1u : 0u, s_warp, ro_tot);
+            __syncthreads();
+            uint32_t da_ex = elf_block_exc_sum_256(is_da ? 1u : 0u, s_warp, da_tot);
             __syncthreads();
             if (any_cust) {
                 s_dr_cidx[tid] = cidx;
@@ -1023,11 +1034,14 @@ static __global__ void k_elf_emit_tus(
                 }
                 __syncthreads();
             }
-            if (k < ndr) {
+            if (k < ndr && rr.type != 0u) {
                 uint32_t esym = 0u; int64_t add = 0;
                 elf_resolve_reloc(rr, sym_map, esym, add);
-                if (is_std) {
-                    elf_write_rela_64(rdata, rdpos + std_ex, (uint64_t)rr.offset,
+                if (is_ro) {
+                    elf_write_rela_64(rrodata, rro_pos + ro_ex, (uint64_t)rr.offset,
+                                      ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                } else if (is_da) {
+                    elf_write_rela_64(rdata, rd_pos + da_ex, (uint64_t)rr.offset,
                                       ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
                 } else {
                     Elf64_Rela_Dev* rcd = (Elf64_Rela_Dev*)(out + s_crela_off[cidx]);
@@ -1035,7 +1049,8 @@ static __global__ void k_elf_emit_tus(
                                       ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
                 }
             }
-            rdpos += std_tot;
+            rro_pos += ro_tot;
+            rd_pos  += da_tot;
             __syncthreads();
         }
     }

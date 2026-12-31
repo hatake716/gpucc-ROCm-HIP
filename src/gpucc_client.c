@@ -22,6 +22,8 @@ static const char *const ENV_KEYS[] = {
     "GPUCC_NO_INPROC_ASM",
     "GPUCC_NO_TAIL_SCHED",
     "GPUCC_DISK_THREADS",
+    "GPUCC_AS",
+    "GPUCC_STACK_SIZE",
 };
 
 typedef struct {
@@ -260,6 +262,7 @@ int main(int argc, char **argv) {
     if (!read_u32_fd(fd, &rc_u) ||
         !relay_str_fd(fd, STDOUT_FILENO) ||
         !relay_str_fd(fd, STDERR_FILENO)) {
+        fprintf(stderr, "gpucc-client: daemon disconnected unexpectedly (possible OOM or crash)\n");
         close(fd);
         _exit(1);
     }

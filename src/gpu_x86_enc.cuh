@@ -105,6 +105,7 @@ struct X64Asm {
     __device__ __forceinline__ bool try_get_single_imm(uint32_t, int64_t&) const { return false; }
     __device__ __forceinline__ bool try_get_inlined_imm(uint32_t, uint32_t, int64_t&) const { return false; }
     __device__ __forceinline__ bool try_pop_rax_load(uint32_t) { return false; }
+    __device__ __forceinline__ void mark_last_noreturn() {}
     __device__ __forceinline__ void add_reloc(uint32_t off, uint32_t target_id, int32_t addend, uint8_t type, uint8_t tkind) {
         if (num_relocs < max_relocs) {
             relocs[num_relocs] = {off, target_id, addend, type, tkind};
@@ -149,11 +150,13 @@ struct X64Asm {
     // ---- Basic control / stack ----
     __device__ __forceinline__ void nop() { emit8(0x90); }
     __device__ __forceinline__ void ud2() { emit8(0x0F); emit8(0x0B); }
+    __device__ __forceinline__ void endbr64() { emit8(0xF3); emit8(0x0F); emit8(0x1E); emit8(0xFA); }
+    __device__ __forceinline__ void int3() { emit8(0xCC); }
     __device__ __forceinline__ void asm_barrier() {}
     __device__ __forceinline__ void inline_asm(uint32_t, uint32_t) {}
     __device__ __forceinline__ void clabel(uint32_t, uint32_t, uint32_t = 0) {}
     __device__ __forceinline__ void mark_clabel_addr_taken(uint32_t) {}
-    __device__ __forceinline__ void ret() { emit8(0xC3); }
+    __device__ __forceinline__ void ret(bool sls = false) { emit8(0xC3); if (sls) int3(); }
     __device__ __forceinline__ void leave() { emit8(0xC9); }
     __device__ __forceinline__ void push(uint8_t r) { if (r >= 8) emit8(0x41); emit8(0x50 + (r & 7)); }
     __device__ __forceinline__ void pop(uint8_t r)  { if (r >= 8) emit8(0x41); emit8(0x58 + (r & 7)); }
@@ -260,6 +263,12 @@ struct X64Asm {
     __device__ __forceinline__ void mov_sym_32s(uint8_t dst, uint32_t sym_id) {
         rex(true, 0, 0, dst); emit8(0xC7); modrm(3, 0, dst);
         add_reloc(pos, sym_id, 0, R_X86_64_32S, REL_SYM);
+        emit32(0);
+    }
+    // RIP-relative load from symbol (used with %gs: prefix for __ref_stack_chk_guard(%rip))
+    __device__ __forceinline__ void mov_rip_rm64(uint8_t dst, uint32_t sym_id) {
+        rex(true, dst, 0, 0); emit8(0x8B); modrm(0, dst, 5);
+        add_reloc(pos, sym_id, -4, R_X86_64_PC32, REL_SYM);
         emit32(0);
     }
 
@@ -373,11 +382,18 @@ struct X64Asm {
         add_reloc(pos, sym_id, -4, R_X86_64_PLT32, REL_SYM);
         emit32(0);
     }
+    __device__ __forceinline__ void jmp_sym(uint32_t sym_id, bool sls = false) {
+        emit8(0xE9);
+        add_reloc(pos, sym_id, -4, R_X86_64_PLT32, REL_SYM);
+        emit32(0);
+        if (sls) int3();
+    }
     __device__ __forceinline__ void call_r64(uint8_t r) {
         rex(false, 0, 0, r); emit8(0xFF); modrm(3, 2, r);
     }
-    __device__ __forceinline__ void jmp_r64(uint8_t r) {
+    __device__ __forceinline__ void jmp_r64(uint8_t r, bool sls = false) {
         rex(false, 0, 0, r); emit8(0xFF); modrm(3, 4, r);
+        if (sls) int3();
     }
 
     // Block memory copy / fill (uses RDI, RSI, RCX)

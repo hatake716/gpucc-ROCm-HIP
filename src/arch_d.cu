@@ -219,6 +219,7 @@ __global__ void k_clone_pch_envs(
         uint4 ff4 = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
         for (uint32_t i = tid; i < h4; i += bsz) { shd[i] = ff4; thd[i] = ff4; }
         block_zero_bytes(dst.syms, 0, (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
+        block_zero_bytes(dst.rodata, 0, (size_t)dst.rodata_cap, tid, bsz);
         block_zero_bytes(dst.data, 0, (size_t)dst.data_cap, tid, bsz);
         return;
     }
@@ -242,6 +243,7 @@ __global__ void k_clone_pch_envs(
 
     uint32_t rsz = (src.rodata_size <= dst.rodata_cap) ? src.rodata_size : dst.rodata_cap;
     for (uint32_t i = tid; i < rsz; i += bsz) dst.rodata[i] = src.rodata[i];
+    block_zero_bytes(dst.rodata, (size_t)rsz, (size_t)dst.rodata_cap, tid, bsz);
     uint32_t dsz = (src.data_size <= dst.data_cap) ? src.data_size : dst.data_cap;
     for (uint32_t i = tid; i < dsz; i += bsz) dst.data[i] = src.data[i];
     block_zero_bytes(dst.data, (size_t)dsz, (size_t)dst.data_cap, tid, bsz);
@@ -273,6 +275,7 @@ __global__ void k_clone_pch_envs(
         dst.num_syms        = ns;
         dst.rodata_size     = rsz;
         dst.data_size       = dsz;
+        dst.data_overflow   = src.data_overflow | ((src.rodata_size > dst.rodata_cap) ? 1u : 0u) | ((src.data_size > dst.data_cap) ? 2u : 0u);
         dst.bss_size        = src.bss_size;
         dst.num_data_relocs = ndr;
         dst.synth_used      = ssz;
@@ -293,7 +296,7 @@ __global__ void k_clone_pch_envs(
 }
 
 // Multi-Warp Giant-TU Phase 3A Parallel Read-Only Pre-Scanner (GIANT_W=8 warps per giant TU across all 82 SMs!)
-__global__ __launch_bounds__(32, 10) void k_arch_d_decl_prescan_giant(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 10) void k_arch_d_decl_prescan_giant(
     TokenStreamSoA ts,
     const TuDesc* __restrict__ d_tus,
     const uint32_t* __restrict__ d_giant_tus,
@@ -322,7 +325,7 @@ __global__ __launch_bounds__(32, 10) void k_arch_d_decl_prescan_giant(
 
 // Persistent LPT work-stealing 32-Thread Warp-Cooperative Phase 3A Decl Pass!
 // Uses ~9 KB SMEM (256 sym + 128 tag + ConstEval stacks + 32-func batch) -> 7 blocks/SM at 50% carveout (64KB SMEM + 64KB L1D)!
-__global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 7) void k_arch_d_decl_pass(
     TokenStreamSoA ts,
     TuDesc* __restrict__ d_tus,
     const uint32_t* __restrict__ d_tu_order,
@@ -360,7 +363,7 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
         uint32_t slot = s_slot;
         if (slot >= num_tus) break;
         uint32_t tu = d_tu_order ? d_tu_order[slot] : slot;
-        uint64_t t0 = (lane == 0 && d_trace) ? clock64() : 0ULL;
+        uint64_t t0 = (lane == 0 && d_trace) ? gpu_wall_clock64() : 0ULL;
         // 32-lane parallel SMEM hot-cache clear (~12 cycles!)
         for (uint32_t i = lane; i < DHC_SYM_CAP; i += 32u) s_hot.sym_meta[i] = 0u;
         for (uint32_t i = lane; i < DHC_TAG_CAP; i += 32u) s_hot.tag_len[i]  = 0u;
@@ -388,7 +391,7 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
             d_tu_func_counts[tu] = cnt;
             d_tus[tu].func_count = cnt;
             if (d_trace) {
-                uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
+                uint32_t kclk = (uint32_t)((gpu_wall_clock64() - t0) >> 10);
                 if (kclk > atomicMax(d_trace + 0, kclk)) {
                     d_trace[1] = tu;
                     d_trace[2] = d_tus[tu].tok_count;
@@ -404,7 +407,7 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
 
 // Phase 3B-Struct Part 1A (TIER-1 FAST PATH): Ultra-Lean 32-Thread SMEM Parser (REG<=51, STACK=0, 8 blocks/SM = 256 thr/SM!)
 // Captures ~78% of all structs (<=12 simple fields) in ~1.3ms/wave with ZERO warp divergence!
-__global__ __launch_bounds__(32, 8) void k_arch_d_decl_deferred_structs_fast(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 8) void k_arch_d_decl_deferred_structs_fast(
     TokenStreamSoA ts,
     DeferredStructDef* __restrict__ d_def_structs,
     const uint32_t* __restrict__ d_def_struct_cnt,
@@ -445,7 +448,7 @@ __global__ __launch_bounds__(32, 8) void k_arch_d_decl_deferred_structs_fast(
 }
 
 // Phase 3B-Struct Part 1B (SLOW PATH): Zero-divergence 1-thread-per-block parser (16 blocks/SM = 1,312 workers across 82 SMs!)
-__global__ void k_arch_d_decl_deferred_structs_slow(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_arch_d_decl_deferred_structs_slow(
     TokenStreamSoA ts,
     DeferredStructDef* __restrict__ d_def_structs,
     const uint32_t* __restrict__ d_slow_structs,
@@ -475,7 +478,7 @@ __global__ void k_arch_d_decl_deferred_structs_slow(
 }
 
 // Phase 3B-Struct Part 1 (legacy all-in-one, kept for PCH): Zero-divergence 1-thread-per-block parallel field-list parser
-__global__ void k_arch_d_decl_deferred_structs(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_arch_d_decl_deferred_structs(
     TokenStreamSoA ts,
     DeferredStructDef* __restrict__ d_def_structs,
     uint32_t* __restrict__ d_def_struct_cnt,
@@ -581,7 +584,7 @@ __global__ void k_arch_d_layout_deferred_structs_list(
 }
 
 // Phase 3B (PCH eager): Massively parallel high-occupancy TU-chunked deferred function signature parser across ALL 82 SMs!
-__global__ __launch_bounds__(32, 10) void k_arch_d_decl_deferred_funcs(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 10) void k_arch_d_decl_deferred_funcs(
     TokenStreamSoA ts,
     DeferredFuncDecl* __restrict__ d_deferred,
     const uint32_t* __restrict__ d_deferred_cnt,
@@ -607,7 +610,7 @@ __global__ __launch_bounds__(32, 10) void k_arch_d_decl_deferred_funcs(
 
 // Phase 3B-Func LAZY (Post-BFS!): Parses signatures ONLY for BFS-alive functions & prototypes actually referenced by live code!
 // Cuts 4.87M raw deferred funcs down to ~200K (~20x fewer signatures parsed & TypeRec/ParamRec writes!)
-__global__ __launch_bounds__(32, 10) void k_arch_d_decl_deferred_funcs_lazy(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 10) void k_arch_d_decl_deferred_funcs_lazy(
     TokenStreamSoA ts,
     DeferredFuncDecl* __restrict__ d_deferred,
     const uint32_t* __restrict__ d_live_def_idx,
@@ -880,7 +883,7 @@ __global__ void k_extract_init_lens(
 
 // Phase 3B-Init: Massively parallel 32-lane warp-cooperative global initializer pass across ALL 82 SMs!
 // Runs AFTER Phase 3B-Struct so all struct layouts are complete and sym_hash is RO!
-__global__ __launch_bounds__(32, 7) void k_arch_d_decl_deferred_inits(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 7) void k_arch_d_decl_deferred_inits(
     TokenStreamSoA ts,
     const DeferredGlobalInit* __restrict__ d_def_inits,
     const uint32_t* __restrict__ d_init_order,
@@ -906,13 +909,13 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_deferred_inits(
         uint32_t idx = d_init_order ? d_init_order[slot] : slot;
         const DeferredGlobalInit di = d_def_inits[idx];
         if (di.pad[0] == 255u) continue;
-        uint64_t t0 = (lane == 0 && d_init_trace) ? clock64() : 0ULL;
+        uint64_t t0 = (lane == 0 && d_init_trace) ? gpu_wall_clock64() : 0ULL;
         uint32_t mode_fb = 0u;
         run_deferred_global_init_warp(ts, di, d_envs[di.tu_id], s_ws, lane, d_deferred,
                                       d_init_trace ? &mode_fb : nullptr);
         if (lane == 0 && d_init_trace) {
             if (mode_fb & 1u) atomicAdd(d_init_trace + 6, 1u);
-            uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
+            uint32_t kclk = (uint32_t)((gpu_wall_clock64() - t0) >> 10);
             if (kclk > atomicMax(d_init_trace + 0, kclk)) {
                 const TuEnv& te = d_envs[di.tu_id];
                 uint32_t vtk = (di.decl_tid < te.max_types) ? te.types[di.decl_tid].kind : 255u;
@@ -1211,7 +1214,7 @@ __global__ void k_classify_trivial(
     // 1. Detect `is_inline_asm == 1` (small `static inline` containing `TK_ASM` that ACTUALLY needs inlining!)
     // Simple register/memory-only asm helpers (e.g. `readl`, `writel`, `__ffs`, `fls`) work 100% out-of-line
     // and avoid 58x re-parsing `gen_inline_asm` inside hot callers like `e1000_update_stats` & `arch_show_interrupts`!
-    if (is_si && tlen <= 320u && decl_tid < env.max_types && env.types[decl_tid].members_count > 0) {
+    if (is_si && tlen <= 320u && decl_tid < env.max_types && env.types[decl_tid].kind == TY_FUNC) {
         uint32_t ms = env.types[decl_tid].members_start;
         uint32_t np = env.types[decl_tid].members_count;
         uint64_t phash[8];
@@ -1231,7 +1234,7 @@ __global__ void k_classify_trivial(
                 phash[pi] = 0ULL;
             }
         }
-        bool has_asm = false, asm_uses_param = false, must_inline = param_has_as;
+        bool has_asm = false, asm_uses_param = false, has_pushsection = false, must_inline = param_has_as;
         for (uint32_t ap = body_s; ap <= body_e; ap++) {
             uint8_t ak = __ldg(f_kind + ap);
             if (ak == TK_BUILTIN_CONSTANT_P || ak == TK_IF) {
@@ -1265,7 +1268,7 @@ __global__ void k_classify_trivial(
                                         must_inline = true; break;
                                     }
                                     if (c0 == '.' && c1 == 'p' && k + 11u < slen && sp[k + 2u] == 'u' && sp[k + 3u] == 's' && sp[k + 4u] == 'h') {
-                                        must_inline = true; break;
+                                        must_inline = true; has_pushsection = true; break;
                                     }
                                 }
                             } else if (colon_cnt == 1 || colon_cnt == 2) {
@@ -1295,8 +1298,8 @@ __global__ void k_classify_trivial(
             env.syms[sid].is_inline_asm = 1;
             env.syms[sid].body_start = body_s | pch_body_bit;
             env.syms[sid].body_end   = body_e;
-            // Only suppress out-of-line emission when asm() references a parameter (may require constant "i" constraint!)
-            if (asm_uses_param) fj.func_flags |= 2u;
+            // Suppress out-of-line copy for constant-"i" param asm, .pushsection helpers (e.g. stac/clac), or always_inline
+            if (asm_uses_param || has_pushsection || env.syms[sid].is_always_inline) fj.func_flags |= 2u;
             return;
         }
     }
@@ -1335,6 +1338,38 @@ __global__ void k_classify_trivial(
             }
         }
         if (has_sw && has_canary && !bad_cf) {
+            env.syms[sid].is_inline_asm = 1;
+            env.syms[sid].body_start = body_s | pch_body_bit;
+            env.syms[sid].body_end   = body_e;
+            fj.func_flags |= 2u;
+            return;
+        }
+    }
+
+    // 1c. `static __always_inline` helpers that reference custom-section (.init/.exit/...) or `is_inline_asm == 1` symbols:
+    // inline into callers and suppress out-of-line `.text` emission to avoid modpost section mismatches!
+    if (is_si && env.syms[sid].is_always_inline && tlen <= 4096u && decl_tid < env.max_types &&
+        env.types[decl_tid].kind == TY_FUNC && !env.types[decl_tid].is_variadic &&
+        env.types[decl_tid].members_count <= 16 &&
+        !ty_is_agg(env.types[env.types[decl_tid].base])) {
+        uint64_t self_h = env.syms[sid].name_hash;
+        bool bad_inl = false, has_static = false, calls_cust = false, calls_i1 = false;
+        for (uint32_t bp = body_s; bp <= body_e; bp++) {
+            uint8_t bk = __ldg(f_kind + bp);
+            if (bk == TK_STATIC) { has_static = true; continue; }
+            if (bk == TK_IDENT) {
+                uint64_t bh = __ldg(f_val + bp);
+                if (bh == self_h) { bad_inl = true; break; }
+                int32_t csid = tu_find_sym_ro(env, ts.d_src, env.sym_hash, bh,
+                                              f_src + __ldg(f_off + bp), __ldg(f_len + bp));
+                if (csid >= 0) {
+                    const SymRec& cs = env.syms[csid];
+                    if (cs.section >= SEC_FIRST_CUSTOM) calls_cust = true;
+                    if (cs.is_inline_asm == 1) calls_i1 = true;
+                }
+            }
+        }
+        if (!bad_inl && (calls_cust || (calls_i1 && tlen <= 700u && !has_static))) {
             env.syms[sid].is_inline_asm = 1;
             env.syms[sid].body_start = body_s | pch_body_bit;
             env.syms[sid].body_end   = body_e;
@@ -1968,7 +2003,7 @@ __device__ bool eval_const_cand_range(
 }
 
 // Stage B (1-thread/block persistent workers on ONLY deduplicated candidates!):
-__global__ void k_classify_const_eval(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_classify_const_eval(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
     const FuncJob* __restrict__ d_flat_raw,
@@ -1990,7 +2025,7 @@ __global__ void k_classify_const_eval(
         uint32_t sid = fj.sym_id;
         if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0) continue;
 
-        uint64_t t0 = d_slow_trace ? clock64() : 0ULL;
+        uint64_t t0 = d_slow_trace ? gpu_wall_clock64() : 0ULL;
         bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
         const TokenStreamSoA& fts = in_pch ? pch_ts : ts;
         uint32_t body_s = fj.body_start;
@@ -2059,7 +2094,7 @@ __global__ void k_classify_const_eval(
             }
         }
         if (d_slow_trace) {
-            uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
+            uint32_t kclk = (uint32_t)((gpu_wall_clock64() - t0) >> 10);
             if (kclk > atomicMax(d_slow_trace + 0, kclk)) {
                 d_slow_trace[1] = fj.tu_id;
                 d_slow_trace[2] = sid;
@@ -2258,7 +2293,7 @@ __global__ void k_classify_inline4(
     if (!needs_inline4 && calls_undef_extern && if_param_mask != 0u) {
         needs_inline4 = true;
     }
-    if (calls_i1_with_param && (fj.func_flags & 1u) != 0u && tlen <= 128u) {
+    if (calls_i1_with_param && (fj.func_flags & 1u) != 0u && (tlen <= 128u || env.syms[sid].is_always_inline)) {
         env.syms[sid].is_inline_asm = 1;
         env.syms[sid].body_start = body_s | pch_body_bit;
         env.syms[sid].body_end   = body_e;
@@ -2718,7 +2753,7 @@ __device__ inline bool icf_compute_key(
     return true;
 }
 
-__global__ void k_icf_claim(
+__global__ GPUCC_LAUNCH_BOUNDS(256, 1) void k_icf_claim(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
     const TuEnv* __restrict__ d_envs,
@@ -2839,7 +2874,8 @@ __global__ void k_icf_verify_canons(
                     if (sid >= env.num_syms) bad = 1u;
                     else if (sid >= pch_ns) remap = 1u;
                 }
-            } else if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S) {
+            } else if (o.op == IR_CALL_SYM || o.op == IR_JMP_SYM || o.op == IR_MOV_RIP_GOT ||
+                       o.op == IR_MOV_SYM_32S || o.op == IR_MOV_RIP_RM64) {
                 uint32_t sid = (uint32_t)o.imm;
                 if (sid >= env.num_syms) bad = 1u;
                 else if (sid >= pch_ns) remap = 1u;
@@ -2894,7 +2930,8 @@ __global__ void k_icf_resolve_dups(
         bool all_ok = true;
         for (uint32_t k = 0; k < fm.ir_len; k++) {
             const IrOp o = ops[k];
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+            if (o.op == IR_CALL_SYM || o.op == IR_JMP_SYM || o.op == IR_MOV_RIP_GOT ||
+                o.op == IR_MOV_SYM_32S || o.op == IR_MOV_RIP_RM64 ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 uint32_t csid = (uint32_t)o.imm;
                 int32_t dsid = (csid < pch_ns) ? (int32_t)csid : icf_remap_sym(can_env, dup_env, d_src, csid);
@@ -2902,7 +2939,7 @@ __global__ void k_icf_resolve_dups(
                 const SymRec& dsr = dup_env.syms[dsid];
                 if (dsr.linkage == LINK_LOCAL && !dsr.is_defined) { all_ok = false; break; }
                 if (o.op == IR_CALL_SYM && dsr.is_inline_asm >= 1u && dsr.is_inline_asm <= 3u) { all_ok = false; break; }
-                if (csid >= pch_ns && !is_kern && o.op != IR_CALL_SYM) {
+                if (csid >= pch_ns && !is_kern && o.op != IR_CALL_SYM && o.op != IR_JMP_SYM) {
                     const SymRec& csr = can_env.syms[csid];
                     bool c_loc = (csr.linkage == LINK_STATIC || (csr.is_defined && csr.section != SEC_UNDEF));
                     bool d_loc = (dsr.linkage == LINK_STATIC || (dsr.is_defined && dsr.section != SEC_UNDEF));
@@ -3342,7 +3379,7 @@ __device__ bool par_advance_stmt(
 
 static constexpr uint32_t SOLO_MAX_ITEMS = PAR_MAX_FUNCS;
 
-__global__ void k_par_plan_splits(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_par_plan_splits(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
     const FuncJob* __restrict__ d_jobs,
@@ -4255,7 +4292,7 @@ __device__ __noinline__ bool par_static_eval_fp(
     return true;
 }
 
-__global__ void k_par_local_static_init(
+__global__ GPUCC_LAUNCH_BOUNDS(256, 1) void k_par_local_static_init(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
     TuEnv* __restrict__ d_envs,
@@ -4438,8 +4475,10 @@ __global__ void k_par_local_static_init(
                     atomicOr(&s_fallback, 1u);
                 } else {
                     uint32_t idx = (uint32_t)s_idx[i];
-                    if (idx < it.arr_len && it.doff + (idx + 1u) * esz <= env.data_cap) {
-                        uint8_t* dst = env.data + it.doff + idx * esz;
+                    uint32_t dcap = 0u;
+                    uint8_t* dbase = tu_sec_buf(env, it.ssec, dcap);
+                    if (idx < it.arr_len && it.doff + (idx + 1u) * esz <= dcap) {
+                        uint8_t* dst = dbase + it.doff + idx * esz;
                         for (uint32_t b = 0; b < esz; b++) dst[b] = (uint8_t)((uv >> (b * 8u)) & 0xFFu);
                     }
                 }
@@ -4451,14 +4490,16 @@ __global__ void k_par_local_static_init(
     // Phase 3: Rare exact fallback to serial emit_global_init if any element had non-trivial exprs/relocs!
     if (s_fallback && tid == 0u) {
         uint32_t sz = at.size ? at.size : 8u;
-        for (uint32_t z = 0; z < sz && it.doff + z < env.data_cap; z++) env.data[it.doff + z] = 0u;
+        uint32_t dcap = 0u;
+        uint8_t* dbase = tu_sec_buf(env, it.ssec, dcap);
+        for (uint32_t z = 0; z < sz && it.doff + z < dcap; z++) dbase[it.doff + z] = 0u;
         TokCursor ec{&cts, it.brace_pos, it.rb_pos + 1u, nullptr};
         emit_global_init(ec, env, it.doff, it.decl_tid, 0, it.ssec, nullptr);
     }
 }
 
 template <bool ENABLE_ASM, bool KERNEL_MODEL>
-__global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
+__global__ GPUCC_LAUNCH_BOUNDS(64, 10) void k_arch_d_parse_to_ir(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
     TuEnv* __restrict__ d_envs,
@@ -4524,7 +4565,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     FuncProf& local_prof = my_sc->prof_buf;
 
     auto run_full_func = [&](uint32_t jid, ParFuncDesc* pdesc) {
-        uint64_t t0 = d_trace ? clock64() : 0ULL;
+        uint64_t t0 = d_trace ? gpu_wall_clock64() : 0ULL;
         if (d_trace) local_prof = {};
         FuncJob& fj = d_jobs[jid];
 
@@ -4577,7 +4618,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         d_meta[jid] = {ir_off, fc.a.overflow ? est_ir : actual_ir, 0, 0};
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
         if (d_trace) {
-            uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
+            uint32_t kclk = (uint32_t)((gpu_wall_clock64() - t0) >> 10);
             if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
                 d_trace->tu_id = fj.tu_id;
                 d_trace->tok_len = fj.tok_len;
@@ -4596,7 +4637,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             cr.ir_len = 0;
             return;
         }
-        uint64_t t0 = d_trace ? clock64() : 0ULL;
+        uint64_t t0 = d_trace ? gpu_wall_clock64() : 0ULL;
         if (d_trace) local_prof = {};
         const FuncJob& fj = d_jobs[pd.jid];
         uint32_t c_tlen = (cr.tok_end > cr.tok_start) ? (cr.tok_end - cr.tok_start) : 1u;
@@ -4636,7 +4677,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.compile_par_chunk(pd, cr);
 
         if (d_trace) {
-            uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
+            uint32_t kclk = (uint32_t)((gpu_wall_clock64() - t0) >> 10);
             if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
                 d_trace->tu_id = fj.tu_id;
                 d_trace->tok_len = c_tlen;
@@ -4715,14 +4756,14 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             }
         } else {
             uint64_t w0 = clock64();
-            while (gpu_load_acquire_agent(&d_heavy_armed[0]) < n_solo_cap && (clock64() - w0) < 131072ULL) {}
+            while (gpu_load_acquire_agent(&d_heavy_armed[0]) < n_solo_cap && gpu_cycle_delta(clock64(), w0) < 131072ULL) {}
         }
     }
 
     const uint32_t n_arm = (total_top == 0u) ? ((num_jobs < 24u) ? num_jobs : 24u) : 0u;
     if (!is_sm_primary && d_sm_heavy && d_heavy_armed && n_arm > 0u) {
         uint64_t w0 = clock64();
-        while (gpu_load_acquire_agent(d_heavy_armed) < n_arm && (clock64() - w0) < 65536ULL) {}
+        while (gpu_load_acquire_agent(d_heavy_armed) < n_arm && gpu_cycle_delta(clock64(), w0) < 65536ULL) {}
     }
 
     const uint32_t rem_solo = (n_solo_total > drain_lim) ? (n_solo_total - drain_lim) : 0u;
@@ -5059,7 +5100,8 @@ __global__ void k_post_ir_scan(
         for (uint32_t k = lane; k < fm.ir_len; k += 32u) {
             const IrOp o = ops[k];
             if (o.op == IR_INLINE_ASM || o.op == IR_JMP_R64 || (o.op == IR_CLABEL && o.r1 != 0u)) my_asm = 1u;
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+            if (o.op == IR_CALL_SYM || o.op == IR_JMP_SYM || o.op == IR_MOV_RIP_GOT ||
+                o.op == IR_MOV_SYM_32S || o.op == IR_MOV_RIP_RM64 ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 uint32_t tsid = (uint32_t)o.imm;
                 if (need_remap && tsid >= pch_ns) {
@@ -5212,18 +5254,20 @@ __device__ __forceinline__ void mini_sym_name_slice(
     len = s.name_len;
 }
 
-// Fast 1-block check for whether ANY TU in wave needs Mini-GAS (1) or Full-GAS (2)
+// Fast 1-block check for whether ANY TU in wave needs Mini-GAS (1), Full-GAS (2), or overflowed .rodata/.data!
 // Eliminates 945KB h_envs_post D2H on non-kernel builds (FFmpeg, SQLite, zlib, single_c99)!
 __global__ void k_check_real_asm(
     const TuEnv* __restrict__ d_envs,
     uint32_t num_tus,
-    uint32_t* __restrict__ d_flags) // [0]=mini_cnt, [1]=full_cnt
+    uint32_t* __restrict__ d_flags) // [0]=mini_cnt, [1]=full_cnt, [2]=data_overflow_mask
 {
     uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
     if (tu >= num_tus) return;
     uint32_t h = d_envs[tu].has_real_asm;
     if (h == 1u) atomicAdd(d_flags + 0, 1u);
     else if (h == 2u) atomicAdd(d_flags + 1, 1u);
+    uint32_t ovf = d_envs[tu].data_overflow;
+    if (ovf) atomicOr(d_flags + 2, ovf);
 }
 
 // Block-Parallel Coalesced Mini-GAS Count (1 full 256-thread block per TU across ALL 82 SMs!)
@@ -5284,7 +5328,8 @@ __global__ void k_mini_gas_count(
         const IrOp* ops = d_ir_arena + fm.ir_off;
         for (uint32_t k = 0; k < fm.ir_len; k++) {
             const IrOp& o = ops[k];
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+            if (o.op == IR_CALL_SYM || o.op == IR_JMP_SYM || o.op == IR_MOV_RIP_GOT ||
+                o.op == IR_MOV_SYM_32S || o.op == IR_MOV_RIP_RM64 ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 mini_sym_name_slice(env, d_src, (uint32_t)o.imm, p, l);
                 lstr += l;
@@ -5405,7 +5450,8 @@ __global__ void k_mini_gas_pack(
         uint32_t need_asm = 0u;
         for (uint32_t k = 0; k < fm.ir_len; k++) {
             const IrOp& o = src_ops[k];
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+            if (o.op == IR_CALL_SYM || o.op == IR_JMP_SYM || o.op == IR_MOV_RIP_GOT ||
+                o.op == IR_MOV_SYM_32S || o.op == IR_MOV_RIP_RM64 ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 const char* p; uint32_t l;
                 mini_sym_name_slice(env, d_src, (uint32_t)o.imm, p, l);
@@ -5435,7 +5481,8 @@ __global__ void k_mini_gas_pack(
         uint32_t op_start = my_opos;
         for (uint32_t k = 0; k < fm.ir_len; k++) {
             IrOp o = src_ops[k];
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+            if (o.op == IR_CALL_SYM || o.op == IR_JMP_SYM || o.op == IR_MOV_RIP_GOT ||
+                o.op == IR_MOV_SYM_32S || o.op == IR_MOV_RIP_RM64 ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 const char* p; uint32_t l;
                 mini_sym_name_slice(env, d_src, (uint32_t)o.imm, p, l);
@@ -5637,8 +5684,7 @@ void gpu_build_multi_pch(
     size_t off_types   = 0;
     size_t off_fields  = align256(off_types   + sizeof(TypeRec) * K * P_TYPES);
     size_t off_params  = align256(off_fields  + sizeof(FieldRec) * K * P_FIELDS);
-    size_t off_rodata  = align256(off_params  + sizeof(FuncParamRec) * K * P_PARAMS);
-    size_t off_drelocs = align256(off_rodata  + (size_t)K * P_RODATA);
+    size_t off_drelocs = align256(off_params  + sizeof(FuncParamRec) * K * P_PARAMS);
     size_t off_synth   = align256(off_drelocs + sizeof(RelocRec) * K * P_DRELOC);
     size_t off_csecs   = align256(off_synth   + (size_t)K * P_SYNTH);
     size_t off_cdata   = align256(off_csecs   + sizeof(CustomSecRec) * K * MAX_CUSTOM_SECS_TU);
@@ -5650,7 +5696,8 @@ void gpu_build_multi_pch(
     size_t off_thash   = align256(off_shash   + sizeof(int32_t) * K * TU_SYM_HASH_CAP);
     size_t end_ff      = align256(off_thash   + sizeof(int32_t) * K * TU_SYM_HASH_CAP);
     // Group 0x00-initialized slabs contiguously -> ONE cudaMemsetAsync!
-    size_t off_data    = end_ff;
+    size_t off_rodata  = end_ff;
+    size_t off_data    = align256(off_rodata  + (size_t)K * P_RODATA);
     size_t off_syms    = align256(off_data    + (size_t)K * P_DATA);
     size_t off_fcnt    = align256(off_syms    + sizeof(SymRec) * K * P_SYMS);
     size_t total_slab  = align256(off_fcnt    + sizeof(uint32_t) * K);
@@ -5674,13 +5721,14 @@ void gpu_build_multi_pch(
     out_pch.d_slab_syms    = d_slab + off_syms;
     out_pch.d_pch_fcnt     = (uint32_t*)(d_slab + off_fcnt);
 
-    CUDA_CHECK(cudaMemsetAsync(d_slab + off_shash, 0xFF, end_ff - off_shash));
-    CUDA_CHECK(cudaMemsetAsync(d_slab + off_data,  0x00, total_slab - off_data));
+    CUDA_CHECK(cudaMemsetAsync(d_slab + off_shash,  0xFF, end_ff - off_shash));
+    CUDA_CHECK(cudaMemsetAsync(d_slab + off_rodata, 0x00, total_slab - off_rodata));
 
     std::vector<TuEnv> hp(K);
     for (uint32_t k = 0; k < K; k++) {
         TuEnv& e = hp[k];
         memset(&e, 0, sizeof(e));
+        e.sym_ret_thunk = e.sym_ind_thunk_r10 = e.sym_ind_thunk_rax = e.sym_ssp_fail = e.sym_ssp_guard = -1;
         e.types           = (TypeRec*)out_pch.d_slab_types     + (size_t)k * P_TYPES;   e.max_types       = P_TYPES;
         e.fields          = (FieldRec*)out_pch.d_slab_fields   + (size_t)k * P_FIELDS;  e.max_fields      = P_FIELDS;
         e.params          = (FuncParamRec*)out_pch.d_slab_params + (size_t)k * P_PARAMS; e.max_params     = P_PARAMS;
@@ -5834,7 +5882,7 @@ void gpu_run_backend_arch_d(
     const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 65536 : (heavy_tu ? 98304 : 16384));
     const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 65536 : (heavy_tu ? 98304 : 16384));
     const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024));
+    const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : ((compile_flags & CF_KERNEL_MODEL) ? (2 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024)));
     const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : ((compile_flags & CF_KERNEL_MODEL) ? (4 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
     const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (heavy_tu ? 16384 : 4096);
     const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
@@ -5860,16 +5908,18 @@ void gpu_run_backend_arch_d(
     // When use_pch is true, k_clone_pch_envs fills shash/thash AND zeroes ONLY unused tails [ns..max_syms) & [dsz..data_cap)!
     // Eliminates 1.91 GB of redundant synchronous cudaMemset per wave on Linux!
     if (!use_pch) {
-        CUDA_CHECK(cudaMemsetAsync(d_all_shash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
-        CUDA_CHECK(cudaMemsetAsync(d_all_thash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
-        CUDA_CHECK(cudaMemsetAsync(d_all_data,  0x00, (size_t)num_tus * MAX_DATA_TU));
-        CUDA_CHECK(cudaMemsetAsync(d_all_syms,  0x00, (size_t)num_tus * MAX_SYMS_TU * sizeof(SymRec)));
+        CUDA_CHECK(cudaMemsetAsync(d_all_shash,  0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemsetAsync(d_all_thash,  0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemsetAsync(d_all_rodata, 0x00, (size_t)num_tus * MAX_RODATA_TU));
+        CUDA_CHECK(cudaMemsetAsync(d_all_data,   0x00, (size_t)num_tus * MAX_DATA_TU));
+        CUDA_CHECK(cudaMemsetAsync(d_all_syms,   0x00, (size_t)num_tus * MAX_SYMS_TU * sizeof(SymRec)));
     }
 
     std::vector<TuEnv> h_envs(num_tus);
     for (uint32_t t = 0; t < num_tus; t++) {
         TuEnv& e = h_envs[t];
         memset(&e, 0, sizeof(e));
+        e.sym_ret_thunk = e.sym_ind_thunk_r10 = e.sym_ind_thunk_rax = e.sym_ssp_fail = e.sym_ssp_guard = -1;
         e.types           = d_all_types   + (size_t)t * MAX_TYPES_TU;   e.max_types       = MAX_TYPES_TU;
         e.fields          = d_all_fields  + (size_t)t * MAX_FIELDS_TU;  e.max_fields      = MAX_FIELDS_TU;
         e.params          = d_all_params  + (size_t)t * MAX_PARAMS_TU;  e.max_params      = MAX_PARAMS_TU;
@@ -6475,8 +6525,8 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemsetAsync(d_icf_stats,   0, sizeof(uint32_t) * 4u));
     }
 
-    const bool enable_dual_lean = (getenv("GPUCC_DUAL_LEAN") != nullptr) && (total_funcs >= 256u);
-    const bool enable_lean = !enable_dual_lean && (getenv("GPUCC_ENABLE_LEAN") != nullptr) && (total_funcs >= 32u);
+    const bool enable_dual_lean = ((compile_flags & CF_HARDENING_MASK) == 0u) && (getenv("GPUCC_DUAL_LEAN") != nullptr) && (total_funcs >= 256u);
+    const bool enable_lean = ((compile_flags & CF_HARDENING_MASK) == 0u) && !enable_dual_lean && (getenv("GPUCC_ENABLE_LEAN") != nullptr) && (total_funcs >= 32u);
     uint32_t lean_lpw = enable_dual_lean ? 4u : 1u;
     if (const char* llpw = getenv("GPUCC_LEAN_LPW")) {
         int v = atoi(llpw);
@@ -6932,12 +6982,24 @@ void gpu_run_backend_arch_d(
         if (h_cr[1] > RELOC_ARENA_CAP) { fprintf(stderr, "gpucc FATAL: RELOC_ARENA_CAP overflow (%u > %u)!\n", h_cr[1], RELOC_ARENA_CAP); exit(1); }
     }
 
-    // Fast 8-byte GPU check for Mini-GAS (1) / Full-GAS (2): skips 945KB h_envs_post D2H on non-kernel builds!
+    // Fast 12-byte GPU check for Mini-GAS (1) / Full-GAS (2) / .rodata/.data overflow:
     auto tm_t0 = std::chrono::high_resolution_clock::now();
-    CUDA_CHECK(cudaMemsetAsync(d_bumps + 20, 0, sizeof(uint32_t) * 2));
+    CUDA_CHECK(cudaMemsetAsync(d_bumps + 20, 0, sizeof(uint32_t) * 3));
     k_check_real_asm<<<(num_tus + 63u) / 64u, 64>>>(d_envs, num_tus, d_bumps + 20);
-    uint32_t h_asm_cnts[2] = {0, 0};
-    CUDA_CHECK(cudaMemcpy(h_asm_cnts, d_bumps + 20, sizeof(uint32_t) * 2, cudaMemcpyDeviceToHost));
+    uint32_t h_asm_cnts[3] = {0, 0, 0};
+    CUDA_CHECK(cudaMemcpy(h_asm_cnts, d_bumps + 20, sizeof(uint32_t) * 3, cudaMemcpyDeviceToHost));
+    if (h_asm_cnts[2] != 0u) {
+        std::vector<TuEnv> h_ovf_envs(num_tus);
+        CUDA_CHECK(cudaMemcpy(h_ovf_envs.data(), d_envs, sizeof(TuEnv) * num_tus, cudaMemcpyDeviceToHost));
+        for (uint32_t t = 0; t < num_tus; t++) {
+            const TuEnv& e = h_ovf_envs[t];
+            if (e.data_overflow) {
+                fprintf(stderr, "gpucc FATAL: TU %u overflowed .rodata/.data buffer (flags=%#x, rodata=%u/%u, data=%u/%u)!\n",
+                        t, e.data_overflow, e.rodata_size, e.rodata_cap, e.data_size, e.data_cap);
+            }
+        }
+        exit(1);
+    }
 
     std::vector<TuEnv> h_envs_post;
     std::vector<uint32_t> mini_tus;

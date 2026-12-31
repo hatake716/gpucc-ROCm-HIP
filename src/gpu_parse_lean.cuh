@@ -1630,7 +1630,7 @@ __device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
 // 32+ warps/SM Zero-Stack Ultra-Lean L1I-Resident Bulk ParseIR Kernel!
 // Supports BOTH serial pre-pass (`dual_mode == 0`) AND concurrent dual-stream bottom-up work-stealing
 // (`dual_mode == 1`, lock-free atomicCAS on `d_job_par_id` + bail queue `d_lean_bail`)!
-__global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
+__global__ GPUCC_LAUNCH_BOUNDS(64, 16) void k_arch_d_parse_lean(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
     TuEnv* __restrict__ d_envs,

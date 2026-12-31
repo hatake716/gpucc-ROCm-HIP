@@ -970,11 +970,13 @@ __device__ __forceinline__ bool pp_is_special_builtin(const char* s, uint32_t il
     if (ilen == 11u) return dev_streq_cstr(s, 11, "__COUNTER__");
     if (ilen == 14u) return dev_streq_cstr(s, 14, "__GPUCC_STEM__");
     if (ilen == 15u) return dev_streq_cstr(s, 15, "__GPUCC_IDENT__");
+    if (ilen == 17u) return dev_streq_cstr(s, 17, "__GPUCC_MODSTEM__");
+    if (ilen == 18u) return dev_streq_cstr(s, 18, "__GPUCC_MODIDENT__");
     return false;
 }
 
 template <typename CtxT, typename OutT>
-__device__ __forceinline__ void pp_emit_tu_stem(CtxT& ctx, OutT& out, bool quoted) {
+__device__ __forceinline__ void pp_emit_tu_stem(CtxT& ctx, OutT& out, bool quoted, bool strip_mod = false) {
     ctx.used_dynamic_builtin = true;
     ctx.used_noncacheable_builtin = true;
     if (quoted) out.putc('"');
@@ -985,6 +987,10 @@ __device__ __forceinline__ void pp_emit_tu_stem(CtxT& ctx, OutT& out, bool quote
         uint32_t s0 = 0, e0 = f.path_len;
         for (uint32_t q = 0; q < f.path_len; q++) if (p[q] == '/') s0 = q + 1;
         for (uint32_t q = f.path_len; q > s0; q--) if (p[q - 1] == '.') { e0 = q - 1; break; }
+        if (strip_mod && e0 >= s0 + 4u &&
+            p[e0 - 4] == '.' && p[e0 - 3] == 'm' && p[e0 - 2] == 'o' && p[e0 - 1] == 'd') {
+            e0 -= 4u;
+        }
         for (uint32_t q = s0; q < e0; q++) {
             char ch = p[q];
             bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
@@ -1959,6 +1965,8 @@ __device__ __noinline__ void pp_expand_buffer(
                         (ilen == 8 && (dev_streq_cstr(id, 8, "__LINE__") || dev_streq_cstr(id, 8, "__FILE__"))) ||
                         (ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) ||
                         (ilen == 15 && dev_streq_cstr(id, 15, "__GPUCC_IDENT__")) ||
+                        (ilen == 17 && dev_streq_cstr(id, 17, "__GPUCC_MODSTEM__")) ||
+                        (ilen == 18 && dev_streq_cstr(id, 18, "__GPUCC_MODIDENT__")) ||
                         (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) ||
                         (ilen == 13 && dev_streq_cstr(id, 13, "__has_include")) ||
                         (ilen == 18 && dev_streq_cstr(id, 18, "__has_include_next")) ||
@@ -1983,6 +1991,11 @@ __device__ __noinline__ void pp_expand_buffer(
                 if ((ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) ||
                     (ilen == 15 && dev_streq_cstr(id, 15, "__GPUCC_IDENT__"))) {
                     pp_emit_tu_stem(ctx, out, ilen == 14);
+                    i = j; continue;
+                }
+                if ((ilen == 17 && dev_streq_cstr(id, 17, "__GPUCC_MODSTEM__")) ||
+                    (ilen == 18 && dev_streq_cstr(id, 18, "__GPUCC_MODIDENT__"))) {
+                    pp_emit_tu_stem(ctx, out, ilen == 17, true);
                     i = j; continue;
                 }
                 if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
@@ -2651,6 +2664,11 @@ __device__ __noinline__ bool pp_emit_special_builtin_ni(
     if ((ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) ||
         (ilen == 15 && dev_streq_cstr(id, 15, "__GPUCC_IDENT__"))) {
         pp_emit_tu_stem(ctx, out, ilen == 14);
+        return true;
+    }
+    if ((ilen == 17 && dev_streq_cstr(id, 17, "__GPUCC_MODSTEM__")) ||
+        (ilen == 18 && dev_streq_cstr(id, 18, "__GPUCC_MODIDENT__"))) {
+        pp_emit_tu_stem(ctx, out, ilen == 17, true);
         return true;
     }
     if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
@@ -5978,7 +5996,7 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
         if (p_dir_cnt) (*p_dir_cnt)++;
         return fast_val;
     }
-    uint64_t tf0 = p_fb_clk ? clock64() : 0ULL;
+    uint64_t tf0 = p_fb_clk ? gpu_wall_clock64() : 0ULL;
     if (p_fb_cnt) (*p_fb_cnt)++;
     uint32_t smark = scr.mark();
     uint32_t cap = 0;
@@ -5993,7 +6011,7 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
         res = p.parse_expr().val;
     }
     scr.restore(smark);
-    if (p_fb_clk) *p_fb_clk += clock64() - tf0;
+    if (p_fb_clk) *p_fb_clk += gpu_wall_clock64() - tf0;
     return res;
 }
 
@@ -7554,7 +7572,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
     PpIfFbCache iffb = {})
 {
     uint32_t nchunks = 0;
-    uint64_t t_tu0 = d_p1_prof ? clock64() : 0ULL;
+    uint64_t t_tu0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
     uint64_t t_gap = 0, t_def = 0, t_inc = 0, t_if = 0, t_if_fb = 0;
     uint32_t n_dirs_vis = 0, n_inc_vis = 0, n_gap_bytes = 0, n_if_dir = 0, n_if_fb = 0;
     uint32_t max_fb_kclk = 0, max_fb_off = 0, max_fb_len = 0, max_fb_fid = 0;
@@ -7787,6 +7805,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             if (!is_template_build && p1h.state && cont_pbal == 0 && fid >= 0 && fid != root_fid && d_file_pure_guard[fid]) {
                 uint32_t st_h = ld_acquire_u32(p1h.state + fid);
                 if (st_h == 2u) {
+                    gpu_inv_scalar_cache();
                     PpP1HdrMeta meta = p1h.meta[fid];
                     if (verify_p1_deps(meta)) {
                         if (p1h.bumps) atomicAdd(p1h.bumps + 2, 1u);
@@ -7849,9 +7868,9 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 PpP1Act act = acts[aidx++];
                 uint8_t ak = (uint8_t)(act.w2 >> 28);
                 if (ak == P1ACT_DEF) {
-                    uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+                    uint64_t td0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                     pp_install_macro_def(st, sh, act.w1, act.w0);
-                    if (d_p1_prof) t_def += clock64() - td0;
+                    if (d_p1_prof) t_def += gpu_wall_clock64() - td0;
                 } else if (ak == P1ACT_CHUNK) {
                     uint32_t src_off = (uint32_t)(act.w0 & 0xFFFFFFFFULL);
                     uint32_t src_len = (uint32_t)(act.w0 >> 32);
@@ -7859,7 +7878,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     uint32_t cflags  = (act.w2 >> 24) & 0xFu;
                     emit_chunk(rfid, src_off, src_len, lstart, cflags, act.w1);
                 } else if (ak == P1ACT_INC) {
-                    uint64_t ti0 = d_p1_prof ? clock64() : 0ULL;
+                    uint64_t ti0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                     if (d_p1_prof) n_inc_vis++;
                     int32_t target = (int32_t)(uint32_t)act.w0;
                     uint32_t word = (uint32_t)target >> 5;
@@ -7874,16 +7893,16 @@ __device__ __noinline__ void run_pp_skeleton_one(
                             if (d_file_pure_guard[target]) st.pragma_once[word] |= bit;
                             fr.act_idx = aidx;
                             push_file(target);
-                            if (d_p1_prof) t_inc += clock64() - ti0;
+                            if (d_p1_prof) t_inc += gpu_wall_clock64() - ti0;
                             pushed_child = true;
                             break;
                         }
                     }
-                    if (d_p1_prof) t_inc += clock64() - ti0;
+                    if (d_p1_prof) t_inc += gpu_wall_clock64() - ti0;
                 } else if (ak == P1ACT_UNDEF) {
-                    uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+                    uint64_t td0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                     pp_undef_macro(st, sh, vfs.d_data + act.w1, act.w2 & 0xFFFFFFu, act.w0);
-                    if (d_p1_prof) t_def += clock64() - td0;
+                    if (d_p1_prof) t_def += gpu_wall_clock64() - td0;
                 } else if (ak == P1ACT_PRAGMA_PACK) {
                     uint32_t src_off = (uint32_t)(act.w0 & 0xFFFFFFFFULL);
                     uint32_t src_len = (uint32_t)(act.w0 >> 32);
@@ -7936,10 +7955,10 @@ __device__ __noinline__ void run_pp_skeleton_one(
         bool is_cond_dir = (dk >= DIR_IFDEF && dk <= DIR_ENDIF) || dk == DIR_ELIF_0 || dk == DIR_ELIF_1;
 
         if (rel_ls > fr.pos) {
-            uint64_t tg0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t tg0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
             if (d_p1_prof) n_gap_bytes += (rel_ls - fr.pos);
             emit_gap_with_cont(fr, fr.pos, rel_ls, fr.line, dir.gap_flags, cur_did, is_cond_dir);
-            if (d_p1_prof) t_gap += clock64() - tg0;
+            if (d_p1_prof) t_gap += gpu_wall_clock64() - tg0;
         }
         fr.pos  = rel_end;
         fr.line = end_line_no;
@@ -7947,18 +7966,18 @@ __device__ __noinline__ void run_pp_skeleton_one(
 
         // O(1) fast path: #define installs pre-parsed shared VfsMacroDef in 1 global load!
         if (dk == DIR_DEFINE) {
-            uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t td0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
             if (dir.macro_def_id != UINT32_MAX) {
                 pp_install_macro_def(st, sh, dir.macro_def_id, dir.arg_hash);
                 if (rec_ok && inc_sp - 1 == rec_sp) {
                     rec_push_act(dir.arg_hash, dir.macro_def_id, ((uint32_t)P1ACT_DEF << 28));
                 }
             }
-            if (d_p1_prof) t_def += clock64() - td0;
+            if (d_p1_prof) t_def += gpu_wall_clock64() - td0;
             continue;
         }
         if (dk == DIR_UNDEF) {
-            uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t td0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
             if (dir.arg_len > 0) {
                 pp_undef_macro(st, sh, vfs.d_data + dir.arg_off, dir.arg_len, dir.arg_hash);
                 if (rec_ok && inc_sp - 1 == rec_sp) {
@@ -7968,11 +7987,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     } else rec_ok = false;
                 }
             }
-            if (d_p1_prof) t_def += clock64() - td0;
+            if (d_p1_prof) t_def += gpu_wall_clock64() - td0;
             continue;
         }
         if (dk == DIR_INCLUDE || dk == DIR_INCLUDE_NEXT) {
-            uint64_t ti0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t ti0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
             if (d_p1_prof) n_inc_vis++;
             int32_t target = dir.resolved_fid;
             if (target == -2) {
@@ -8027,7 +8046,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 uint32_t word = (uint32_t)target >> 5;
                 uint32_t bit  = 1u << ((uint32_t)target & 31);
                 if (st.pragma_once[word] & bit) {
-                    if (d_p1_prof) t_inc += clock64() - ti0;
+                    if (d_p1_prof) t_inc += gpu_wall_clock64() - ti0;
                     continue; // 1-bit O(1) skip!
                 }
                 const VfsFileEntry& tf = vfs.d_files[target];
@@ -8035,14 +8054,14 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                 pp_bc_lookup_global(st, sh, vfs.d_paths + tf.guard_off, tf.guard_len, tf.guard_hash) >= 0);
                 if (guarded) {
                     if (d_file_pure_guard[target]) st.pragma_once[word] |= bit;
-                    if (d_p1_prof) t_inc += clock64() - ti0;
+                    if (d_p1_prof) t_inc += gpu_wall_clock64() - ti0;
                     continue;
                 }
                 if (d_file_pure_guard[target]) st.pragma_once[word] |= bit; // promote pure guard to 1-bit!
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_child_inc = true;
                 push_file(target);
             }
-            if (d_p1_prof) t_inc += clock64() - ti0;
+            if (d_p1_prof) t_inc += gpu_wall_clock64() - ti0;
             continue;
         }
         if (dk == DIR_PRAGMA_ONCE) {
@@ -8082,7 +8101,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             continue;
         }
         if (dk == DIR_IF || dk == DIR_IF_0 || dk == DIR_IF_1 || dk == DIR_IFDEF || dk == DIR_IFNDEF) {
-            uint64_t tif0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t tif0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
             // Evaluate branch chain iteratively with O(1) alt_dir_idx jumps when false!
             uint32_t b_idx = cur_did;
             uint32_t end_i = dir.endif_dir_idx;
@@ -8179,6 +8198,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                             for (uint32_t w = 0; w < 2u; w++) {
                                 uint32_t sl = b_idx * 2u + w;
                                 if (ld_acquire_u32(iffb.state + sl) == 2u) {
+                                    gpu_inv_scalar_cache();
                                     PpIfFbMeta fm = iffb.meta[sl];
                                     if (pp_verify_dep_list_serial(st, sh, iffb.deps, fm.dep_off, fm.dep_cnt)) { already = true; break; }
                                 }
@@ -8210,6 +8230,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                             for (uint32_t w = 0; w < 2u; w++) {
                                 uint32_t sl = b_idx * 2u + w;
                                 if (ld_acquire_u32(iffb.state + sl) == 2u) {
+                                    gpu_inv_scalar_cache();
                                     PpIfFbMeta fm = iffb.meta[sl];
                                     if (pp_verify_dep_list_serial(st, sh, iffb.deps, fm.dep_off, fm.dep_cnt)) { already = true; break; }
                                 }
@@ -8255,7 +8276,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 fr.line = (ed.end_global_nl - fr.base_nl) + 1;
                 fr.dir_idx = end_i + 1;
             }
-            if (d_p1_prof) t_if += clock64() - tif0;
+            if (d_p1_prof) t_if += gpu_wall_clock64() - tif0;
             continue;
         }
     }
@@ -8268,7 +8289,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
     }
     out_nchunks = nchunks;
     if (d_p1_prof) {
-        uint32_t dt_kclk = (uint32_t)((clock64() - t_tu0) >> 10);
+        uint32_t dt_kclk = (uint32_t)((gpu_wall_clock64() - t_tu0) >> 10);
         uint32_t old_mx = atomicMax(d_p1_prof + 0, dt_kclk);
         if (dt_kclk > old_mx) {
             d_p1_prof[1] = (uint32_t)root_fid;
@@ -9188,6 +9209,7 @@ __device__ __noinline__ bool pp_check_if_fb_cache_ni(
     for (uint32_t w = 0; w < 2u; w++) {
         uint32_t sl = b_idx * 2u + w;
         if (ld_acquire_u32(iffb.state + sl) != 2u) continue;
+        gpu_inv_scalar_cache();
         PpIfFbMeta fm = iffb.meta[sl];
         if (pp_verify_dep_list_serial(lst, sh, iffb.deps, fm.dep_off, fm.dep_cnt)) {
             out_cond = (fm.res_bool != 0);
@@ -9356,7 +9378,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
         uint32_t hmask     = lst.hash_cap - 1u;
 
         // Per-TU scalar state (lane 0 owns during scalar mode; synced across warp via s_ctrl)
-        uint64_t t_tu0 = (lane == 0 && d_p1_prof) ? clock64() : 0ULL;
+        uint64_t t_tu0 = (lane == 0 && d_p1_prof) ? gpu_wall_clock64() : 0ULL;
         uint64_t t_gap = 0, t_def = 0, t_inc = 0, t_if = 0;
         uint32_t n_dirs_vis = 0, n_inc_vis = 0, n_gap_bytes = 0, n_if_dir = 0;
         int      inc_sp = 0, if_sp = 0;
@@ -9486,6 +9508,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                 if (p1h.state && cont_pbal == 0 && fid >= 0 && fid != root_fid && d_file_pure_guard[fid]) {
                     uint32_t st_h = ld_acquire_u32(p1h.state + fid);
                     if (st_h == 2u) {
+                        gpu_inv_scalar_cache();
                         PpP1HdrMeta meta = p1h.meta[fid];
                         uint32_t dc = meta.dep_cnt & 0x7FFFFFFFu;
                         if (warp_checked_hit || pp_verify_dep_list_serial(lst, sh, p1h.deps, meta.dep_off, dc)) {
@@ -9558,7 +9581,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                     uint32_t run = non_def_m ? (uint32_t)(__ffs(non_def_m) - 1) : 32u;
                     if (run < 2u) break;
 
-                    uint64_t t0 = (lane == 0 && d_p1_prof) ? clock64() : 0ULL;
+                    uint64_t t0 = (lane == 0 && d_p1_prof) ? gpu_wall_clock64() : 0ULL;
                     bool active = (lane < run);
                     uint64_t nh = d.arg_hash;
                     uint32_t b  = (uint32_t)(nh & hmask);
@@ -9600,7 +9623,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                     didx += par_cnt;
                     first_batch = false;
                     if (lane == 0 && d_p1_prof) {
-                        t_def += clock64() - t0;
+                        t_def += gpu_wall_clock64() - t0;
                         n_dirs_vis += par_cnt;
                     }
                     __syncwarp();
@@ -9623,9 +9646,9 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                         fr.pos = rel_end;
                         fr.line = (d0.end_global_nl - fr.base_nl) + 1u;
                         lst.epoch = cur_ep; lst.num_macros = cur_nm;
-                        uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+                        uint64_t td0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                         pp_install_macro_def(lst, sh, d0.macro_def_id, d0.arg_hash);
-                        if (d_p1_prof) { t_def += clock64() - td0; n_dirs_vis++; }
+                        if (d_p1_prof) { t_def += gpu_wall_clock64() - td0; n_dirs_vis++; }
                         cur_ep = lst.epoch; cur_nm = lst.num_macros;
                     }
                     lst.epoch = cur_ep; lst.num_macros = cur_nm;
@@ -9660,7 +9683,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                     uint32_t run = non_par_m ? (uint32_t)(__ffs(non_par_m) - 1) : 32u;
 
                     if (run >= 2u) {
-                        uint64_t t0 = (lane == 0 && d_p1_prof) ? clock64() : 0ULL;
+                        uint64_t t0 = (lane == 0 && d_p1_prof) ? gpu_wall_clock64() : 0ULL;
                         bool is_def = (lane < run && ak == P1ACT_DEF);
                         uint64_t nh = act.w0;
                         uint32_t b  = (uint32_t)(nh & hmask);
@@ -9722,7 +9745,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                                 if (cur_nc + tot_c <= chunk_lim) cur_nc += tot_c;
                                 else cur_nc = chunk_lim;
                                 aidx += par_cnt;
-                                if (lane == 0 && d_p1_prof && tot_d > 0u) t_def += clock64() - t0;
+                                if (lane == 0 && d_p1_prof && tot_d > 0u) t_def += gpu_wall_clock64() - t0;
                                 __syncwarp();
                                 continue;
                             }
@@ -9738,7 +9761,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                         uint32_t need_push = 0u;
                         uint32_t p1_ready  = 0u;
                         uint32_t dep_off = 0u, dep_cnt = 0u;
-                        uint64_t ti0 = (lane == 0 && d_p1_prof) ? clock64() : 0ULL;
+                        uint64_t ti0 = (lane == 0 && d_p1_prof) ? gpu_wall_clock64() : 0ULL;
                         if (lane == 0) {
                             lst.epoch = cur_ep; lst.num_macros = cur_nm; nchunks = cur_nc;
                             if (d_p1_prof) n_inc_vis++;
@@ -9760,6 +9783,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                                     need_push = 1u;
                                     if (p1h.state && cont_pbal == 0 && target >= 0 && target != root_fid && d_file_pure_guard[target] &&
                                         ld_acquire_u32(p1h.state + target) == 2u) {
+                                        gpu_inv_scalar_cache();
                                         PpP1HdrMeta meta = p1h.meta[target];
                                         p1_ready = 1u; dep_off = meta.dep_off; dep_cnt = meta.dep_cnt & 0x7FFFFFFFu;
                                     }
@@ -9781,7 +9805,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                             if (lane == 0) {
                                 inc_stk[cur_sp - 1].act_idx = aidx;
                                 push_file_scalar(target, dep_ok);
-                                if (d_p1_prof) t_inc += clock64() - ti0;
+                                if (d_p1_prof) t_inc += gpu_wall_clock64() - ti0;
                                 s_ctrl[0] = (uint32_t)inc_sp;
                                 s_ctrl[1] = nchunks;
                                 s_ctrl[2] = lst.epoch;
@@ -9791,22 +9815,22 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                             pushed_child = true;
                             break;
                         } else {
-                            if (lane == 0 && d_p1_prof) t_inc += clock64() - ti0;
+                            if (lane == 0 && d_p1_prof) t_inc += gpu_wall_clock64() - ti0;
                         }
                     } else {
                         if (lane == 0) {
                             lst.epoch = cur_ep; lst.num_macros = cur_nm; nchunks = cur_nc;
                             if (ak0 == P1ACT_DEF) {
-                                uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+                                uint64_t td0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                                 pp_install_macro_def(lst, sh, act.w1, act.w0);
-                                if (d_p1_prof) t_def += clock64() - td0;
+                                if (d_p1_prof) t_def += gpu_wall_clock64() - td0;
                             } else if (ak0 == P1ACT_CHUNK) {
                                 emit_chunk(rfid, (uint32_t)(act.w0 & 0xFFFFFFFFULL), (uint32_t)(act.w0 >> 32),
                                            act.w2 & 0xFFFFFFu, (act.w2 >> 24) & 0xFu, act.w1);
                             } else if (ak0 == P1ACT_UNDEF) {
-                                uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+                                uint64_t td0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                                 pp_undef_macro(lst, sh, vfs.d_data + act.w1, act.w2 & 0xFFFFFFu, act.w0);
-                                if (d_p1_prof) t_def += clock64() - td0;
+                                if (d_p1_prof) t_def += gpu_wall_clock64() - td0;
                             } else if (ak0 == P1ACT_PRAGMA_PACK) {
                                 emit_chunk(rfid, (uint32_t)(act.w0 & 0xFFFFFFFFULL), (uint32_t)(act.w0 >> 32),
                                            act.w2 & 0xFFFFFFu, CHK_RAW_COPY_SAFE, UINT32_MAX);
@@ -9870,10 +9894,10 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                     bool is_cond_dir = (dk >= DIR_IFDEF && dk <= DIR_ENDIF) || dk == DIR_ELIF_0 || dk == DIR_ELIF_1;
 
                     if (rel_ls > fr.pos) {
-                        uint64_t tg0 = d_p1_prof ? clock64() : 0ULL;
+                        uint64_t tg0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                         if (d_p1_prof) n_gap_bytes += (rel_ls - fr.pos);
                         emit_gap_with_cont(fr, fr.pos, rel_ls, fr.line, dir.gap_flags, cur_did, is_cond_dir);
-                        if (d_p1_prof) t_gap += clock64() - tg0;
+                        if (d_p1_prof) t_gap += gpu_wall_clock64() - tg0;
                     }
                     fr.pos  = rel_end;
                     fr.line = end_line_no;
@@ -9892,18 +9916,18 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                                 break;
                             }
                         }
-                        uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+                        uint64_t td0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                         if (dir.macro_def_id != UINT32_MAX) {
                             pp_install_macro_def(lst, sh, dir.macro_def_id, dir.arg_hash);
                             if (rec_ok && inc_sp - 1 == rec_sp) {
                                 rec_push_act(dir.arg_hash, dir.macro_def_id, ((uint32_t)P1ACT_DEF << 28));
                             }
                         }
-                        if (d_p1_prof) t_def += clock64() - td0;
+                        if (d_p1_prof) t_def += gpu_wall_clock64() - td0;
                         continue;
                     }
                     if (dk == DIR_UNDEF) {
-                        uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+                        uint64_t td0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                         if (dir.arg_len > 0) {
                             pp_undef_macro(lst, sh, vfs.d_data + dir.arg_off, dir.arg_len, dir.arg_hash);
                             if (rec_ok && inc_sp - 1 == rec_sp) {
@@ -9913,11 +9937,11 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                                 } else rec_ok = false;
                             }
                         }
-                        if (d_p1_prof) t_def += clock64() - td0;
+                        if (d_p1_prof) t_def += gpu_wall_clock64() - td0;
                         continue;
                     }
                     if (dk == DIR_INCLUDE || dk == DIR_INCLUDE_NEXT) {
-                        uint64_t ti0 = d_p1_prof ? clock64() : 0ULL;
+                        uint64_t ti0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                         if (d_p1_prof) n_inc_vis++;
                         int32_t target = dir.resolved_fid;
                         if (target == -2) {
@@ -9961,7 +9985,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                                         rec_child_inc = true;
                                     }
                                 }
-                                if (d_p1_prof) t_inc += clock64() - ti0;
+                                if (d_p1_prof) t_inc += gpu_wall_clock64() - ti0;
                                 continue;
                             }
                             if (d_file_pure_guard[target]) lst.pragma_once[word] |= bit;
@@ -9971,6 +9995,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                                     d_file_pure_guard[target] && tf.guard_hash != 0) {
                                     uint32_t tst = ld_acquire_u32(p1h.state + target);
                                     if (tst == 2u) {
+                                        gpu_inv_scalar_cache();
                                         if (pp_rec_child_p1_deps_ni(lst, sh, p1h, target, tf.guard_hash, rec_entry_epoch,
                                                                     rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok, rec_had_undef)) {
                                             pre_p1_hit = true;
@@ -10002,7 +10027,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                             }
                             push_file_scalar(target, pre_p1_hit);
                         }
-                        if (d_p1_prof) t_inc += clock64() - ti0;
+                        if (d_p1_prof) t_inc += gpu_wall_clock64() - ti0;
                         continue;
                     }
                     if (dk == DIR_PRAGMA_ONCE) {
@@ -10040,7 +10065,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                         continue;
                     }
                     if (dk == DIR_IF || dk == DIR_IF_0 || dk == DIR_IF_1 || dk == DIR_IFDEF || dk == DIR_IFNDEF) {
-                        uint64_t tif0 = d_p1_prof ? clock64() : 0ULL;
+                        uint64_t tif0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                         uint32_t b_idx = cur_did;
                         uint32_t end_i = dir.endif_dir_idx;
                         bool taken = false;
@@ -10114,7 +10139,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                             fr.line = (ed.end_global_nl - fr.base_nl) + 1;
                             fr.dir_idx = end_i + 1;
                         }
-                        if (d_p1_prof) t_if += clock64() - tif0;
+                        if (d_p1_prof) t_if += gpu_wall_clock64() - tif0;
                         continue;
                     }
                 }
@@ -10153,7 +10178,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
             d_states[tu].epoch      = lst.epoch;
             d_states[tu].err_code   = lst.err_code;
             if (d_p1_prof) {
-                uint32_t dt_kclk = (uint32_t)((clock64() - t_tu0) >> 10);
+                uint32_t dt_kclk = (uint32_t)((gpu_wall_clock64() - t_tu0) >> 10);
                 uint32_t old_mx = atomicMax(d_p1_prof + 0, dt_kclk);
                 if (dt_kclk > old_mx) {
                     d_p1_prof[1]  = (uint32_t)root_fid;
@@ -11547,6 +11572,7 @@ __global__ void k_pp_fast_resolve(
 
         PpTile tile = d_tiles[t_idx];
         if (tile.tu_id != loaded_tu) {
+            if (threadIdx.x == 0 && hc.state) gpu_inv_scalar_cache();
             const uint4* bsrc = (const uint4*)d_states[tile.tu_id].bloom;
             uint4*       bdst = (uint4*)s_bloom;
             for (uint32_t i = threadIdx.x; i < (PP_BLOOM_WORDS >> 2); i += blockDim.x) bdst[i] = bsrc[i];
@@ -11721,7 +11747,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(1, 16) void k_pp_expand_misses(
             atomicAdd(d_hc_stats + 5, 1u);
         }
 
-            uint64_t t_clk0 = d_hc_stats ? clock64() : 0ULL;
+            uint64_t t_clk0 = d_hc_stats ? gpu_wall_clock64() : 0ULL;
         scr.pos = base_scr_pos;
         PpDepLog* dlog = nullptr;
         if (claim_fill) {
@@ -11870,7 +11896,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(1, 16) void k_pp_expand_misses(
         d_chunk_out_len[cid]   = final_len;
         d_chunk_stage_off[cid] = soff;
         if (d_hc_stats) {
-            uint32_t dt_kclk = (uint32_t)((clock64() - t_clk0) >> 10);
+            uint32_t dt_kclk = (uint32_t)((gpu_wall_clock64() - t_clk0) >> 10);
             uint32_t old_mx = atomicMax(d_hc_stats + 8, dt_kclk);
             if (dt_kclk > old_mx) {
                 d_hc_stats[9]  = (uint32_t)c.file_id;

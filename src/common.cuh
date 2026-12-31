@@ -62,10 +62,17 @@ enum GpuArchMode : int {
 
 // Codegen / ABI compile flags (passed via CLI -> TuEnv::compile_flags)
 enum CompileFlags : uint32_t {
-    CF_NONE          = 0,
-    CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
-    CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
-    CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_NONE            = 0,
+    CF_KERNEL_MODEL    = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
+    CF_NO_SSE          = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
+    CF_UNSIGNED_CHAR   = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_IBT             = 1u << 3, // -fcf-protection=branch: emit endbr64 on indirect branch targets
+    CF_RETPOLINE       = 1u << 4, // -mindirect-branch=thunk-extern: route indirect call/jmp through thunks
+    CF_RETHUNK         = 1u << 5, // -mfunction-return=thunk-extern: jmp __x86_return_thunk instead of ret
+    CF_SLS             = 1u << 6, // -mharden-sls=all: emit int3 after ret and indirect jmp
+    CF_STACK_PROTECTOR = 1u << 7, // -fstack-protector*: guard functions with stack canary
+    CF_SSP_GS          = 1u << 8, // -mstack-protector-guard-reg=gs: %gs:__ref_stack_chk_guard(%rip)
+    CF_HARDENING_MASK  = CF_IBT | CF_RETPOLINE | CF_RETHUNK | CF_SLS | CF_STACK_PROTECTOR | CF_SSP_GS,
 };
 
 // ============================================================

@@ -82,6 +82,7 @@ void gpu_run_backend_arch_c(
 
     CUDA_CHECK(cudaMemset(d_all_shash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(d_all_thash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_all_rodata, 0x00, (size_t)num_tus * MAX_RODATA_TU));
     CUDA_CHECK(cudaMemset(d_all_data,  0x00, (size_t)num_tus * MAX_DATA_TU));
 
     std::vector<TuEnv> h_envs(num_tus);
@@ -99,6 +100,7 @@ void gpu_run_backend_arch_c(
         e.data_relocs     = d_all_drelocs + (size_t)t * MAX_DRELOC_TU;  e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
         e.single_threaded = 1u;
+        e.sym_ret_thunk = e.sym_ind_thunk_r10 = e.sym_ind_thunk_rax = e.sym_ssp_fail = e.sym_ssp_guard = -1;
     }
     CUDA_CHECK(cudaMemcpy(d_envs, h_envs.data(), sizeof(TuEnv) * num_tus, cudaMemcpyHostToDevice));
 
@@ -457,6 +459,7 @@ static void run_arch_ab_common(
 
     CUDA_CHECK(cudaMemset(d_all_shash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(d_all_thash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_all_rodata, 0x00, (size_t)num_tus * MAX_RODATA_TU));
     CUDA_CHECK(cudaMemset(d_all_data,  0x00, (size_t)num_tus * MAX_DATA_TU));
 
     std::vector<TuEnv> h_envs(num_tus);
@@ -474,6 +477,7 @@ static void run_arch_ab_common(
         e.data_relocs     = d_all_drelocs + (size_t)t * MAX_DRELOC_TU;  e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
         e.single_threaded = 1u;
+        e.sym_ret_thunk = e.sym_ind_thunk_r10 = e.sym_ind_thunk_rax = e.sym_ssp_fail = e.sym_ssp_guard = -1;
     }
     CUDA_CHECK(cudaMemcpy(d_envs, h_envs.data(), sizeof(TuEnv) * num_tus, cudaMemcpyHostToDevice));
 

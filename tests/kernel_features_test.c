@@ -2,8 +2,10 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <string.h>
+#include <stdlib.h>
 
 extern void __compiletime_assert_999(void); // MUST NEVER BE REFERENCED!
+extern void __gpucc_unreachable_tail(void); // MUST NEVER BE REFERENCED (pruned after noreturn)!
 
 // 1. Custom sections (code + data + const rodata)
 __attribute__((section(".init.text")))
@@ -40,6 +42,52 @@ static struct Outer g_outer = {
     .p.b = 20,
     .arr = { [1 ... 3] = 99 }
 };
+
+// 4b. WMI parenthesized char[] string initializer + SF_TOP_CONST .rodata vs mutable .data
+struct wmi_device_id_test {
+    const char guid_string[37];
+    int flags;
+};
+static const struct wmi_device_id_test wmi_ids_ro[] = {
+    { ("05122C01-7D05-4138-843F-6B7B58C5A211"), 1 },
+    { (("A2345678-1234-5678-9ABC-DEF012345678")), 2 },
+    { "", 0 },
+};
+static int g_mut_val = 7;
+static const int g_ro_val = 123;
+static const int *g_mut_ptr_to_const = &g_ro_val;
+static const int * const g_ro_ptr_to_ro = &g_ro_val;
+
+// 4c. Zero-param .pushsection inline asm helper (stac/clac pattern) & __always_inline -> .init.text
+static __inline__ void zero_param_pushsec_helper(void) {
+    __asm__ __volatile__("1: nop\n\t.pushsection .rodata.pushsec_test,\"a\"\n\t.long 1b - .\n\t.popsection" ::: "memory");
+}
+
+static __inline__ __attribute__((__always_inline__)) int always_inl_init_helper(int x) {
+    return init_fn(x) + 1;
+}
+
+__attribute__((section(".init.text")))
+int init_caller_of_always_inl(int x) {
+    return always_inl_init_helper(x);
+}
+
+__attribute__((__noreturn__))
+static void fatal_noreturn_helper(int code) {
+    exit(code);
+}
+
+static int test_noreturn_switch(int v) {
+    switch (v) {
+        case 0: return 10;
+        case 1: return 20;
+        default:
+            fatal_noreturn_helper(9);
+            __gpucc_unreachable_tail();
+    }
+    __gpucc_unreachable_tail();
+    return 0;
+}
 
 // 5. __builtin_constant_p + dead branch elimination + _Generic + __auto_type + overflow builtins
 int test_kernel_builtins(int runtime_x) {
@@ -174,6 +222,19 @@ int main(void) {
     if (alias_target(23) != 100) fails++;
     if (sum_var(4, 10, 20, 30, 40) != 100) fails++;
     if (g_outer.p.a != 10 || g_outer.p.b != 20 || g_outer.arr[0] != 0 || g_outer.arr[1] != 99 || g_outer.arr[3] != 99) fails++;
+    // WMI parenthesized string initializers (global & local)
+    char local_wmi[16] = ("local-wmi");
+    const struct wmi_device_id_test local_wmi_st = { .guid_string = ("11112222-3333-4444-5555-666677778888"), .flags = 5 };
+    if (strcmp(wmi_ids_ro[0].guid_string, "05122C01-7D05-4138-843F-6B7B58C5A211") != 0) fails++;
+    if (strcmp(wmi_ids_ro[1].guid_string, "A2345678-1234-5678-9ABC-DEF012345678") != 0) fails++;
+    if (wmi_ids_ro[2].guid_string[0] != '\0') fails++;
+    if (strcmp(local_wmi, "local-wmi") != 0 || strcmp(local_wmi_st.guid_string, "11112222-3333-4444-5555-666677778888") != 0) fails++;
+    if (*g_mut_ptr_to_const != 123 || *g_ro_ptr_to_ro != 123 || g_mut_val != 7) fails++;
+    g_mut_ptr_to_const = &g_mut_val;
+    if (*g_mut_ptr_to_const != 7) fails++;
+    zero_param_pushsec_helper();
+    if (init_caller_of_always_inl(5) != 17) fails++;
+    if (test_noreturn_switch(0) != 10 || test_noreturn_switch(1) != 20) fails++;
     // -funsigned-char check
     char ch = (char)200;
     if ((int)ch != 200) fails++;

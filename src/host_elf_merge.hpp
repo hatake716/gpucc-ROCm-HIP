@@ -497,6 +497,18 @@ static inline bool merge_elf64_objs(
     };
 
     // 4. Merge relocations from A and B
+    auto rewrite_c_jump_table_reloc = [&](uint32_t tag, const MergedSec& dst_sec, uint32_t& nsym, int64_t& add) {
+        if ((dst_sec.sh_flags & M_SHF_EXECINSTR) == 0) return;
+        if ((tag >> 30) != 1u) return;
+        uint32_t lidx = tag & 0x3FFFFFFFu;
+        if (lidx >= locals.size()) return;
+        const OutSym& os = locals[lidx];
+        if (os.shndx >= 1 && os.shndx <= num_content_secs &&
+            msecs[os.shndx].name == ".data.rel.ro.c_jump_table") {
+            nsym = os.shndx;
+            add += (int64_t)os.value;
+        }
+    };
     for (uint32_t i = 1; i < A.nsh; i++) {
         if (A.sh[i].sh_type != M_SHT_RELA) continue;
         uint32_t target_a = A.sh[i].sh_info;
@@ -508,8 +520,11 @@ static inline bool merge_elf64_objs(
         for (uint32_t r = 0; r < nr; r++) {
             uint32_t osym = (uint32_t)(rels[r].r_info >> 32);
             uint32_t rtype = (uint32_t)(rels[r].r_info & 0xFFFFFFFFULL);
-            uint32_t nsym = (osym < A.nsyms) ? resolve_tag(a_sym_tag[osym]) : 0u;
-            ms.relas.push_back(Elf64_Rela{rels[r].r_offset, ((uint64_t)nsym << 32) | rtype, rels[r].r_addend});
+            uint32_t tag  = (osym < A.nsyms) ? a_sym_tag[osym] : 0u;
+            uint32_t nsym = resolve_tag(tag);
+            int64_t  add  = rels[r].r_addend;
+            rewrite_c_jump_table_reloc(tag, ms, nsym, add);
+            ms.relas.push_back(Elf64_Rela{rels[r].r_offset, ((uint64_t)nsym << 32) | rtype, add});
         }
     }
     for (uint32_t i = 1; i < B.nsh; i++) {
@@ -524,8 +539,10 @@ static inline bool merge_elf64_objs(
         for (uint32_t r = 0; r < nr; r++) {
             uint32_t osym = (uint32_t)(rels[r].r_info >> 32);
             uint32_t rtype = (uint32_t)(rels[r].r_info & 0xFFFFFFFFULL);
-            uint32_t nsym = (osym < B.nsyms) ? resolve_tag(b_sym_tag[osym]) : 0u;
+            uint32_t tag  = (osym < B.nsyms) ? b_sym_tag[osym] : 0u;
+            uint32_t nsym = resolve_tag(tag);
             int64_t  add  = rels[r].r_addend + ((osym < B.nsyms) ? b_sym_addend_delta[osym] : 0LL);
+            rewrite_c_jump_table_reloc(tag, ms, nsym, add);
             ms.relas.push_back(Elf64_Rela{rels[r].r_offset + off_shift, ((uint64_t)nsym << 32) | rtype, add});
         }
     }

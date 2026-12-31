@@ -1,165 +1,279 @@
 <p align="center">
-  <img src="assets/banner.png" alt="gpucc — compiling C at shader speed" width="100%">
+  <img src="assets/banner.png" alt="gpucc banner" width="100%" />
 </p>
 
 <p align="center">
-  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on NVIDIA (CUDA) or AMD Radeon (ROCm / HIP) GPUs.</strong>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/backend-ROCm%20%2F%20HIP%20(Wave32)%20%7C%20CUDA-red.svg" alt="ROCm/HIP and CUDA" />
+  <img src="https://img.shields.io/badge/target-x86__64%20ELF64-orange.svg" alt="x86_64 ELF64" />
+  <img src="https://img.shields.io/badge/status-Experimental%20Dev-yellow.svg" alt="Experimental Development Version" />
+  <img src="https://img.shields.io/badge/C%20standard-C99%20%2B%20GNU%20extensions-green.svg" alt="C99 + GNU extensions" />
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <strong>日本語</strong> | <a href="README.en.md">English</a>
 </p>
 
-<p align="center">
-  <a href="docs/linux-7.4.md">Official Linux 7.4 Parity</a> &middot;
-  <a href="docs/rocm-hip.md">ROCm / HIP &amp; Ringo v4</a> &middot;
-  <a href="docs/architecture.md">Architecture</a> &middot;
-  <a href="docs/benchmarks.md">Benchmarks</a> &middot;
-  <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
-  <a href="docs/daemon.md">Daemon Mode</a>
-</p>
+> [!CAUTION]
+> **【重要】開発版ソフトウェア・自己責任での導入について**
+>
+> 本リポジトリは、NVIDIA CUDA 向け GPU C コンパイラ [`kklemon/gpucc`](https://github.com/kklemon/gpucc) を **AMD ROCm / HIP（RDNA3 Wave32）** へ移植し、Linux カーネル構築向けの C99 / GNU C 拡張対応を進めている **開発版（実験的実装）** です。
+> - **導入・利用はすべて自己責任でお願いします**: ビルド、テスト、カーネル構築、実機または仮想環境での起動を含む一切の操作は利用者の自己責任にて実施してください。
+> - **無保証・本番環境非推奨**: [MIT ライセンス](LICENSE) に基づき **「現状有姿（AS IS）」・無保証** で提供されます。十分なバックアップのない環境や本番環境での使用、ホスト OS の起動カーネルの安易な置き換えは推奨しません。
+> - **ハードウェア / ドライバ依存**: 動作はご利用の ROCm バージョン、GPU アーキテクチャ（`gfx*`）、カーネルの `/dev/kfd` ドライバ、メモリ / VRAM 容量に大きく依存します。
+
+# gpucc (ROCm / HIP 版)
+
+**プリプロセス・字句解析・構文解析・IR 生成・最適化・レジスタ割り当て・ELF64 オブジェクト出力までの一連のコンパイル処理を GPU 上で並列実行し、標準の `x86_64` ELF64 オブジェクトファイルを生成する GPU 並列 C コンパイラです。**
+
+オリジナルの [`kklemon/gpucc`](https://github.com/kklemon/gpucc) をベースに **AMD ROCm / HIP バックエンド**（**Radeon RX 7800 XT / `gfx1101` Wave32**・**ROCm 7.2.4 / AMD Clang 22.0.0** で検証）を実装し、さらに GNU / Linux カーネル構文拡張を追加したことで、**公式上流 Linux 7.4（`7.4.0`）の C 翻訳単位 2,947 ファイルすべて** を GPU でコンパイル・`GNU ld` でリンク・`objtool` エラー `0` 件で通過させ、**`gcc 16.2.0` CPU ビルドとの QEMU/KVM 実行結果・ハッシュ 100% 完全一致** を確認しています。
+
+> [!NOTE]
+> ROCm/HIP 移植の技術詳細および公式 Linux 7.4 検証の全記録は [ROCm / HIP 移植ノート](docs/rocm-hip.md) および [公式 Linux 7.4 完全一致検証レポート](docs/linux-7.4.md) を参照してください。
 
 ---
 
-### AMD ROCm / HIP Port & Official Linux 7.4 (`7.4.0`) Parity
+## 公式 Linux 7.4 (`7.4.0`) CPU vs GPU 完全一致検証サマリー
 
-This repository ports [`gpucc`](https://github.com/kklemon/gpucc) to **AMD ROCm / HIP** (tested on **Radeon RX 7800 XT / `gfx1101`**, RDNA3 Wave32, ROCm 7.2.4, via [`flake.nix`](flake.nix)) and verifies **100% feature and SHA-256 hash parity** on **official Linux 7.4 (`7.4.0`)** built from a **100% identical `.config`** against **`gcc (GCC) 16.2.0`** — alongside all **2,562 built-in C translation units** of the **Linux 7.4.0 Ringo v4 (`7.4.0-ringo4`)** kernel.
+検証環境: **AMD Ryzen 7 5700X3D** + **AMD Radeon RX 7800 XT（`gfx1101`）**。公式上流ソース `linux-7.4.tar.xz`（SHA-256: `59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6`）および **完全に同一の `.config`**（SHA-256: `a8d0b4ee5b14da5ea5a02b693ce6a0f6fede3b96d8ad02feecb92542fca16a6a`）で比較しました。
+
+| 項目 | CPU ビルド (`gcc 16.2.0`, `-j16`) | GPU ビルド (`gpucc`, RX 7800 XT / `gfx1101`) |
+| --- | --- | --- |
+| Built-in C 翻訳単位 (TU) | `2,947 / 2,947` 成功 | **`2,947 / 2,947` 成功（失敗 `0`）** |
+| C コンパイル所要時間（`187` フラグ群） | `179.237 s`（Kbuild 全体 `204.407 s`） | **`40.991 s` ウォームデーモン（16並列 `gcc` 比 `4.37×` 高速）** |
+| GPU カーネル実行時間合計 | — | `37,687.17 ms`（`224,236` 関数 / `561,979,904` トークン / PP `2,550.79 MB`） |
+| Group 0（`1,369` TU）コールド / ウォーム | — | `4.875 s`（`GPU 4,461.97 ms`） / `4.877 s`（`GPU 4,451.75 ms`） |
+| `objtool` 検証 | — | **`fail = 0`**（`29.06 s`, `warn_files = 1,814 / 2,947`） |
+| `vmlinux` / `bzImage` サイズ | `37,081,856 B` / `11,802,112 B` | `105,668,536 B` / `20,051,456 B`（`true_symless = 0`） |
+| リンク後の GPU `.o` 保全 | — | **`2,947 / 2,947` 全 SHA-256 無変更**（`link_wall = 24.093 s`） |
+| QEMU/KVM 実行検証 | 起動 `3.618 s` | **連続 3 回ブートで `44 / 44` 項目 PASS**（`4.637 s`, `4.563 s`, `4.599 s`） |
+| `DMESG_ERRORS` / `CONSOLE_FATALS` | `0` / `0` | GPU 全 3 ブートとも **`0` / `0`** |
+
+全 13 サブシステム機能（`CGROUP2`, `LOOPBACK_V4`, `DUMMY_NET`, `TMPFS`, `OVERLAYFS`, `LOOP_EXT2`, `EXT4_NVME`, `EXT4_VIRTIO`, `VIRTIO_RNG`, `NTSYNC`, `IO_URING`, `NAMESPACES`, `SECCOMP`）が PASS し、全 18 ハッシュ（`PCI_HASH`, `PROC_FS_HASH`, `CRYPTO_ALGOS=30` / `CRYPTO_LIST_HASH`, `TMPFS_SHA`, `OVERLAYFS_SHA`, `LOOP_EXT2_SHA`, `EXT4_NVME_SHA`, `EXT4_VIRTIO_SHA`, `TCP_V4_SHA`, `TCP_V6_SHA`, `UDP_V4_SHA`, `AF_ALG_SHA256`, `AF_ALG_AES_CBC_SHA`, `IO_URING_SHA`, `IPC_EVENT_SHA`, `FUTEX_SMP_SHA`, `MMAP_COW_SHA`, `WORKLOAD_HASH`）が CPU と GPU（1〜3 回目すべて）でビット完全一致しました。
+
+また、カスタムカーネル **`Ringo v4`（`7.4.0-ringo4`）** でも built-in C `2,562 / 2,562` TU を **`29.172 s`**（137 フラグ群, `objtool fail=0`, `bzImage = 19,727,360 B` vs CPU `18,981,888 B`）で構築し、QEMU/KVM での完全一致を確認しています（詳細: [docs/rocm-hip.md](docs/rocm-hip.md), [docs/linux-7.4.md](docs/linux-7.4.md)）。
+
+---
+
+## 導入方法（詳細）
+
+### 1. 動作要件
+
+- **OS / アーキテクチャ**: `x86_64` Linux
+- **CPU**: AVX2 対応 CPU（[`Makefile`](Makefile) でホスト側 `arch_d.o` / `main.o` を `-O3 -mavx2` でビルドします）
+- **GPU（既定の ROCm/HIP バックエンド `BACKEND=hip`）**:
+  - Wave32 モード（`-mno-wavefrontsize64`）対応 AMD Radeon GPU（検証済み: RDNA3 `gfx1101`）
+  - ROCm / HIP 環境（`hipcc`, `rocminfo`, `hipcub`, `rocprim`, `rocm-device-libs`）
+  - `/dev/kfd` および `/dev/dri` への読み書き権限（`render` / `video` グループ所属）
+- **GPU（上流 NVIDIA CUDA バックエンド `BACKEND=cuda` を使う場合）**:
+  - NVIDIA GPU（フォールバック `sm_75` 以上）および CUDA Toolkit（`nvcc`）
+- **ホストツールチェーン**: `gcc`, GNU `binutils`（`ld`, `as`）, `make`, `python3`
+- **Linux 7.4 カーネル検証スクリプト（`scripts/test_linux_7_4.py`）実行時の追加要件**:
+  - `qemu-system-x86_64`（`/dev/kvm` 有効環境）, `flex`, `bison`, `bc`, `perl`, `openssl`, `elfutils`（`libelf`）, `e2fsprogs`（`mkfs.ext4`）, `busybox`, `curl`, `xz`, `cpio`, `gzip`, `lz4`, `zstd`
+
+### 2. 方法 A: Nix Flake を使う導入手順（推奨）
+
+リポジトリ内の [`flake.nix`](flake.nix) に、検証済みの ROCm / HIP 環境（`rocmPackages.clr`, `rocmPackages.hipcub`, `rocmPackages.rocprim`, `rocmPackages.rocminfo`）、ホストツールチェーン、QEMU およびカーネル構築用ツール一式が定義されており、`HIPCUB_INCLUDE` / `ROCPRIM_INCLUDE` / `ROCM_CLR_PATH` / `ROCM_DEVICE_LIB_PATH` などの環境変数も自動設定されます。
 
 ```bash
-# Enter the ROCm 7.2.4 / HIP Nix devShell, build gpucc, and run test suites
-nix develop && make -j$(nproc) && make test
+# 1. リポジトリを取得
+git clone https://github.com/hatake716/gpucc-ROCm-HIP.git
+cd gpucc-ROCm-HIP
 
-# Run official Linux 7.4 CPU vs GPU compile, link, and 3x QEMU/KVM parity harness
-python3 scripts/test_linux_7_4.py --phase all --extra-gpu-boots 2
-```
+# 2. Nix 開発シェルに入る
+nix develop
 
-| Verification Target | GPU (`RX 7800 XT` / `gpucc`) | CPU Baseline | Parity & Speed |
-|---|---|---|---|
-| **Official Linux 7.4 (`7.4.0`) Compile** | **2,947 / 2,947 C TUs OK** (`40.991 s` warm daemon, `objtool` `fail=0`) | `gcc 16.2.0 -j16` (`179.237 s`) | **4.37× speedup**, `true_symless=0` |
-| **Official Linux 7.4 Post-Link & Boot** | **2,947 / 2,947 SHA256 untouched**, `bzImage` (`20,051,456 B`) | `bzImage` (`11,802,112 B`) | Identical `.config`, **0** faults across **3/3** GPU boots |
-| **Official Linux 7.4 QEMU/KVM Check** | **44 / 44 checks PASS**: `SECCOMP`, `TCP_V4`/`V6`, `UDP_V4`, `AF_ALG`, `IO_URING`, `NTSYNC`, `EXT4` (NVMe/VirtIO), `OVERLAYFS`, `NAMESPACES`, `MMAP_COW`, `CGROUP2` | Exact match | **100% bit-identical hashes** (`all_passed: true`) |
-| **Ringo v4 (`7.4.0-ringo4`) Build & Boot** | **2,562 / 2,562 C TUs OK** (`29.172 s` warm daemon), `bzImage` (`19,727,360 B`) | Running host kernel (`18,981,888 B`) | Bit-identical QEMU/KVM parity (`all_passed: true`) |
-
-See [docs/linux-7.4.md](docs/linux-7.4.md) for full official Linux 7.4 build metrics and bit-identical SHA-256 digests, and [docs/rocm-hip.md](docs/rocm-hip.md) for Wave32 architecture details and Ringo v4 verification.
-
----
-
-**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
-
-The host CPU does zero C parsing or codegen: it copies deduplicated source bytes to VRAM once, launches the CUDA compiler kernels, and writes the resulting ELF64 objects to disk.
-
-### What It Compiles
-
-Measured on an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCPU AMD EPYC 7H12** (`-j32`):
-
-| Codebase | Files | LOC | `gpucc` (RTX 3090) | `gcc -j32` (EPYC) | Speedup | Verification |
-|---|---:|---:|---:|---:|---:|---|
-| **SQLite 3.47** (amalgamation) | 2 | 294K | **~0.06 s** | ~3.8 s (`-O0`) | **~61×** | Bit-identical SQL output |
-| **FFmpeg 7.1** (pure C99) | 1,891 | 905K | **~0.21 s** | ~7.5 s (`-O0`) | **~35×** | Bit-exact `libavutil` / `swscale` |
-| **Linux 6.12.6 UP** (`x86_64`) | 695 | 614K | **~0.24 s** | ~11.6 s (`-O2`) | **~47×** | Boots live in QEMU |
-| **Linux 6.12.6 SMP** (`x86_64`) | 1,648 | 1.46M | **~0.56 s** | ~27.6 s (`-O2`) | **~49×** | Boots live in QEMU (`-smp 2`) |
-
-Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](docs/benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
-
-> [!WARNING]
-> **`gpucc` is an experimental, very early-stage implementation.** It was built as a proof of concept to explore compiling real-world C codebases on a GPU. Expect rough edges, incomplete language coverage, and breaking changes. Do not use it for production builds (unless you're in a hurry and need to compile a bootable Linux kernel within a second for whatever reason; who am I to judge).
-
----
-
-## Quickstart
-
-**Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
-
-```bash
-# Build gpucc (auto-detects your GPU architecture via nvidia-smi)
+# 3. ビルドと自己テストを実行
 make -j$(nproc)
-
-# Run the C99, kernel-features, and inline-asm torture suites
 make test
-
-# Compile and link a C program directly
-./build/gpucc hello.c -o hello && ./hello
-
-# Compile a multi-file project into .o files with per-stage GPU profiling
-./build/gpucc --profile --outdir /tmp/objs -Iinclude src/*.c
 ```
 
-For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](docs/daemon.md).
+対話シェルに入らず 1 コマンドでビルドとテストを実行することもできます。
+
+```bash
+nix develop . --command bash -lc 'make -j$(nproc) && make test'
+```
+
+`Makefile` は既定で `rocminfo` から `gfx*` を自動検出し、取得できない場合は `gfx1101` にフォールバックします。別の Radeon GPU アーキテクチャを明示指定する場合は `GPU_ARCH` を渡してください。
+
+```bash
+nix develop . --command bash -lc 'make -j$(nproc) GPU_ARCH=gfx1100 && make test'
+```
+
+`make test` を実行すると以下 3 本のテストスイートが GPU でコンパイル・実行され、全件パスすることを確認できます。
+- `tests/c99_torture.c` -> `C99 TORTURE SUITE: 39 PASSED, 0 FAILED`
+- `tests/kernel_features_test.c` -> `KERNEL FEATURES TEST: ALL PASSED`
+- `tests/asm_torture.c` -> `INLINE ASM TORTURE SUITE: ALL PASSED`
+
+### 3. 方法 B: Nix を使わない一般的な Linux での導入手順
+
+Ubuntu / Debian / Arch Linux / Fedora など Nix 以外の環境で導入する手順です。
+
+#### 手順 1: 依存パッケージの準備
+以下をインストールしてください（パッケージ名は各ディストリビューションの ROCm パッケージ体系に合わせて読み替えてください）。
+- **ビルド基礎**: `gcc`, `binutils`, `make`, `python3`
+- **ROCm / HIP**: `hipcc`, `rocminfo`, `hipcub`, `rocprim`, `rocm-device-libs`（`amdgcn/bitcode` を含むパッケージ）
+- **Linux 7.4 カーネル比較テストも行う場合**: `qemu-system-x86_64`, `flex`, `bison`, `bc`, `perl`, `openssl`, `libelf`（開発ヘッダ）, `e2fsprogs`, `busybox`, `curl`, `xz`, `cpio`, `gzip`, `lz4`, `zstd`
+
+#### 手順 2: GPU デバイス権限の確認
+`/dev/kfd` と `/dev/dri/render*` へアクセスできることを確認し、`rocminfo` で対象 GPU が認識されているか確認します。
+
+```bash
+ls -l /dev/kfd /dev/dri/render*
+rocminfo | grep -E "Name:|gfx"
+```
+
+権限エラーが出る場合は、現在のユーザーを `render` と `video` グループへ追加し、再ログインしてください。
+
+```bash
+sudo usermod -aG render,video "$USER"
+```
+
+#### 手順 3: パスを指定してビルド & テスト
+ROCm が `/opt/rocm` 等にある場合は、環境のパスに合わせて [`Makefile`](Makefile) の変数を上書きしてビルドします。
+
+```bash
+git clone https://github.com/hatake716/gpucc-ROCm-HIP.git
+cd gpucc-ROCm-HIP
+
+make -j$(nproc) \
+  GPU_ARCH=gfx1101 \
+  HIPCC=/opt/rocm/bin/hipcc \
+  ROCM_DEVICE_LIB_PATH=/opt/rocm/amdgcn/bitcode \
+  HIPCUB_INCLUDE=/opt/rocm/include \
+  ROCPRIM_INCLUDE=/opt/rocm/include
+
+make test
+```
+
+- インラインアセンブリ出力・フォールバック（`src/host_asm_emit.hpp`）で使う GNU アセンブラ `as` は、実行時に `GPUCC_AS` 環境変数を優先し、未指定時は `PATH` から検索されます。非標準パスの `as` を使う場合は `export GPUCC_AS=/path/to/as` を指定してください。
+
+#### （参考）NVIDIA CUDA バックエンドを使う場合
+
+```bash
+make BACKEND=cuda GPU_ARCH=sm_86 -j$(nproc)
+make test
+```
+（`BACKEND=cuda` 時は `nvidia-smi` から `GPU_ARCH` を自動検出し、未検出時は `sm_75` にフォールバックします。）
+
+### 4. 基本的な使い方とデーモンモード
+
+```bash
+# 単体 C ソースを GPU でコンパイルしてリンク実行
+./build/gpucc tests/c99_torture.c -lm -o build/test_c99_torture
+./build/test_c99_torture
+
+# 複数ファイルを一括コンパイル（GPU 起動コストを償却）
+./build/gpucc -O2 -c src1.c src2.c src3.c
+
+# Linux カーネル互換フラグを指定してオブジェクト出力
+./build/gpucc -D__GNUC__=13 -funsigned-char -c kernel_unit.c -o kernel_unit.o
+```
+
+Linux Kbuild のように数百〜数千ファイルを複数グループに分けて連続ビルドする場合は、`build/gpucc --daemon` と `build/gpucc-client` を用いた常駐デーモンモードを利用できます（詳細: [docs/daemon.md](docs/daemon.md)）。
+
+### 5. 公式 Linux 7.4 カーネル比較テストの実行方法 (`scripts/test_linux_7_4.py`)
+
+[`scripts/test_linux_7_4.py`](scripts/test_linux_7_4.py) はリポジトリ直下の作業ディレクトリ `.work/linux-7.4/`（gitignore 対象）に公式 `linux-7.4.tar.xz` を展開して検証を行います。**ホスト OS の `/boot` や稼働中カーネルには一切変更を加えません。**
+
+```bash
+# 全工程を一括実行（準備 -> CPU ビルド -> フラグ取得 -> GPU ビルド -> リンク -> QEMU 3回ブート比較）
+nix develop . --command bash -lc 'python3 scripts/test_linux_7_4.py --phase all --extra-gpu-boots 2'
+```
+
+フェーズごとに個別実行することもできます。
+
+```bash
+python3 scripts/test_linux_7_4.py --phase prepare   # linux-7.4.tar.xz 取得・展開と initramfs 用ツール配置
+python3 scripts/test_linux_7_4.py --phase cpu       # gcc による CPU ベースラインビルド
+python3 scripts/test_linux_7_4.py --phase capture   # Kbuild フラグ群のキャプチャ
+python3 scripts/test_linux_7_4.py --phase gpu       # デーモンモードで 2,947 TU を GPU コンパイル
+python3 scripts/test_linux_7_4.py --phase link      # objtool 検査と vmlinux / bzImage リンク
+python3 scripts/test_linux_7_4.py --phase qemu --extra-gpu-boots 2  # QEMU/KVM 上で CPU vs GPU 3回ブート比較
+```
+
+各フェーズの結果 JSON は `.work/linux-7.4/`（`cpu_report.json`, `compile_report.json`, `link_report.json`, `qemu_comparison.json`）に出力されます。
+
+### 6. トラブルシューティング
+
+- **`build/gpucc` 再ビルド後に古いデーモンが残っている場合**:
+  テストやカーネルビルドの前に既存のデーモンプロセスを停止してください。
+  ```bash
+  pkill -f "[g]pucc --daemon" || true
+  ```
+- **HIP / GPU デバイスが認識されない・権限エラーになる場合**:
+  `rocminfo` で `gfx*` ターゲットが出力されるか、および `/dev/kfd` と `/dev/dri/renderD*` のパーミッションを確認してください。複数 GPU がある環境では `GPU_ARCH=gfx...` を明示指定してください。
+- **Nix 以外の環境でビットコードやヘッダが見つからない場合**:
+  `ROCM_DEVICE_LIB_PATH`（`amdgcn/bitcode` ディレクトリ）、`HIPCUB_INCLUDE`、`ROCPRIM_INCLUDE` を `make` 引数で明示指定してください。
+- **`as` が見つからないエラーが出る場合**:
+  GNU `binutils` の `as` に `PATH` が通っているか確認するか、`GPUCC_AS=/path/to/as` を設定してください。
 
 ---
 
-## How It Works
+## 仕組み
+
+1 バッチ内のすべてのソースファイルを単一のデバイスメモリバッファへ結合し、コンパイラ全工程を **10 段階の GPU パス** として全 SM / Compute Unit 上で同時並列実行します。
 
 ```mermaid
 flowchart LR
-    VFS["Host VFS<br/>(1x H2D copy)"] --> PP["GPU Preprocessor<br/>+ Multi-PCH"]
-    PP --> LEX["9-State DFA<br/>Monoid Lexer"]
-    LEX --> IDX["Radix-Sort<br/>Brace Indexer"]
-    IDX --> DECL["GPU Decl Pass<br/>+ Dead-Code BFS"]
-    DECL --> CG["GPU Parse → IR<br/>→ RegAlloc → x86-64"]
-    CG --> ELF["Parallel GPU<br/>ELF64 Emitter"]
+    VFS["Host VFS<br/>(1x H2D copy)"] --> PP["GPU Preprocessor<br/>+ Multi-PCH"] --> LEX["9-State DFA<br/>Monoid Lexer"] --> IDX["Radix-Sort<br/>Brace Indexer"] --> DECL["GPU Decl Pass<br/>+ Dead-Code BFS"] --> CG["GPU Parse -> IR<br/>-> RegAlloc -> x86-64"] --> ELF["Parallel GPU<br/>ELF64 Emitter"]
 ```
 
-- **9-State DFA Monoid Lexing**: C lexical states are packed into a 64-bit finite transformation monoid and resolved across raw source bytes via parallel prefix scan, followed by shared-memory coalesced tokenization.
-- **Parallel Structural Indexing**: Brace nesting depth is computed via prefix sum and matched with a radix sort, giving every thread $O(1)$ `{` ↔ `}` jumps to skip function bodies during declaration analysis.
-- **Automatic Multi-PCH in VRAM**: Common header closures (like Linux kernel headers) are preprocessed and declaration-parsed once and cloned across translation units on GPU.
-- **Function- & Intra-Function Parallelism**: Live functions are work-stolen across SMs, and giant functions (such as SQLite's `sqlite3VdbeExec`) split `switch` arms across parallel GPU workers.
-
-For the full pipeline breakdown and the four explored GPU architectures (`--arch=A|B|C|D`), see [docs/architecture.md](docs/architecture.md).
+- **データ並列字句解析・インデクシング**: 9 状態 DFA のモノイド並列プレフィックススキャンによりソース全体を同時にトークン化し、基数ソートに基づく括弧インデクサで関数境界とレキシカルスコープを特定します。
+- **関数単位の並列コード生成**: すべての翻訳単位に含まれる全関数を Warp / Wavefront へ並列割り当てし、再帰下降パース・SSA IR 生成・最適化パス・線形スキャンレジスタ割り当て・`x86_64` 命令選択を VRAM 上で実行します。
+- **Multi-PCH とデーモンモード**: 常駐デーモンが共通ヘッダを事前コンパイル済みスナップショット（`Multi-PCH`）として VRAM 上に保持し、大量の翻訳単位で重複プリプロセスを削減します。
+- **ROCm / HIP Wave32 互換レイヤ**: `src/gpu_compat.cuh` により CUDA Warp プリミティブ（`__shfl_*`, `__ballot_sync`, `__any_sync`, `__all_sync`, `__activemask`）および hipCUB / rocPRIM を AMDGPU Wave32（`-mno-wavefrontsize64`）へ抽象化しています。
 
 ---
 
-## Booting Linux 6.12.6 in QEMU
+## 上流 CUDA ベンチマーク参考値
 
-All **1,648 C files** of an expanded `x86_64` SMP Linux 6.12.6 kernel (SMP, PCI, ACPI, VirtIO, TCP/IP, ext4, overlayfs, cgroups, io_uring, 40 crypto drivers) compile on GPU and boot cleanly in QEMU (`-smp 2`):
+上流リポジトリ [`kklemon/gpucc`](https://github.com/kklemon/gpucc) で報告されている NVIDIA RTX 3090 vs 31-vCPU EPYC 7H12 (`-j32`) のベンチマーク結果です。
 
-```text
-Linux (none) 6.12.6 #2 SMP x86_64 GNU/Linux
-nproc: 2 | online: 0-1
-PCI devices: 8 | VirtIO devices: 2
-PING 127.0.0.1: 2 packets transmitted, 2 received, 0% packet loss
-crypto drivers: 40
-cgroups: cpu cpuacct blkio devices freezer pids
-GPUCC_VM_BOOT_OK
-```
+| ベンチマーク | 規模 | `gpucc` (RTX 3090) | `gcc -j32` (EPYC 7H12) | 速度比 | 検証 |
+| --- | --- | --- | --- | --- | --- |
+| **SQLite 3.47** | 2 files, 294K LOC | **~0.06 s** | ~3.8 s (`-O0`) | **~61×** | SQL 出力ビット完全一致 |
+| **FFmpeg 7.1** | 1,891 files, 905K LOC | **~0.21 s** | ~7.5 s (`-O0`) | **~35×** | `libavutil` / `swscale` ビット完全一致 |
+| **Linux 6.12.6 UP** | `x86_64`, 695 files, 614K LOC | **~0.24 s** | ~11.6 s (`-O2`) | **~47×** | QEMU でライブ起動 |
+| **Linux 6.12.6 SMP** | `x86_64`, 1,648 files, 1.46M LOC | **~0.56 s** | ~27.6 s (`-O2`) | **~49×** | QEMU でライブ起動 (`-smp 2`) |
 
-Full kernel ABI details, inline-assembly handling, and object accounting are in [docs/linux-kernel.md](docs/linux-kernel.md).
+`zlib`, `Lua 5.4`, `zstd`, `mbedTLS` でも `gcc -O2` とのビット完全一致が検証されています。
 
 ---
 
-## Current Limitations
+## 制限事項
 
-- **Experimental research compiler**: Built to test how far full-GPU compilation can go, not a drop-in production replacement for GCC or Clang.
-- **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
-- **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
-- **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **GPU backends (HIP / ROCm & CUDA)**: Supports **AMD ROCm / HIP** Wave32 (`BACKEND=hip`, default; tested on RDNA3 `gfx1101`) via `src/gpu_compat.cuh` and **NVIDIA CUDA** (`BACKEND=cuda`, `sm_75`+ tested).
-
----
-
-## Roadmap
-
-- [ ] **Full C99 compliance**. Close remaining edge cases in preprocessor, types, and ABI lowering
-- [ ] **Broader C standards**. Fuller C11, C17, and C23 support
-- [ ] **Optimization levels**. `-O1` / `-O2` GPU IR passes, broader inlining, and improved register allocation
-- [ ] **GPU-native linking**. Move symbol resolution and ELF linking onto the GPU alongside compilation
-- [ ] **Debug symbols**. DWARF (`-g`) emission for `gdb` / profiling
-- [ ] **Better diagnostics**. Source-mapped error messages, warnings, and recovery
-- [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and explore AMD GPU support (HIP / ROCm)
-- [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
-- [ ] **C++ support**. Exploratory frontend/IR work for a practical C++ subset
+- **ターゲットアーキテクチャ**: **`x86_64` ELF64** のみ出力可能（ARM64 / RISC-V 非対応）。
+- **対応言語**: **C 言語**（C99 + 一部 C11/C23 および GNU/Linux カーネル拡張）のみ対応（**C++ 非対応**）。
+- **最適化水準**: `O0` / `O1` / 一部の `-O2` SSA パス（`constprop`, `copyprop`, `dce`, `mem2reg`, dead-code BFS）に対応していますが、GCC / LLVM `-O2`/`-O3` 相当の高度なベクトル化や LTO は実装していません。そのため生成される `vmlinux` / `bzImage` は `gcc -O2` より大きくなります。
+- **インラインアセンブリ**: `src/host_asm_emit.hpp` 経由でホスト側の GNU `as` と連携するため GNU `binutils` が必要です。
+- **デバッグ情報**: 完全な DWARF デバッグ情報の出力には非対応です。
+- **ROCm 検証範囲**: ROCm 7.2.4 環境の **RDNA3 Wave32（`gfx1101`）** で動作・完全一致を確認していますが、Wave64 専用世代や他の ROCm バージョンでは `GPU_ARCH` 指定や追加検証が必要になる場合があります。
 
 ---
 
-## Documentation
+## 今後の予定 (Roadmap)
 
-- [docs/linux-7.4.md](docs/linux-7.4.md) — Official Linux 7.4 (`7.4.0`) unified-`.config` CPU-vs-GPU parity report, fixes, and hashes
-- [docs/rocm-hip.md](docs/rocm-hip.md) — AMD ROCm / HIP Wave32 port, Linux 7.4 compiler fixes, and Ringo v4 verification
-- [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
-- [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
-- [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
-- [docs/daemon.md](docs/daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
+- 他の RDNA / CDNA `gfx*` アーキテクチャおよび非 Nix ディストリビューションでの動作検証拡大
+- 生成バイナリサイズ縮小に向けた SSA 最適化パスの拡充
+- CMake / Meson / Kbuild 向け `gpucc-client` ドロップイン互換性の向上
+- C23 / GNU カーネル拡張の網羅性向上
 
-## License
+---
 
-[MIT](LICENSE)
+## ドキュメント一覧
+
+- [README.en.md](README.en.md) — English README
+- [docs/linux-7.4.md](docs/linux-7.4.md) — 公式 Linux 7.4 (`7.4.0`) CPU vs GPU 完全一致検証レポート
+- [docs/rocm-hip.md](docs/rocm-hip.md) — AMD ROCm / HIP 移植設計・Ringo v4 検証記録
+- [docs/architecture.md](docs/architecture.md) — コンパイラパイプライン・GPU パス設計（英語）
+- [docs/benchmarks.md](docs/benchmarks.md) — 上流ベンチマーク手法と結果（英語）
+- [docs/linux-kernel.md](docs/linux-kernel.md) — Linux カーネルコンパイル解説（英語）
+- [docs/daemon.md](docs/daemon.md) — 常駐デーモンモード & Multi-PCH 解説（英語）
+
+---
+
+## ライセンス
+
+[MIT License](LICENSE)（無保証・現状有姿で提供）。
+上流プロジェクト: [`kklemon/gpucc`](https://github.com/kklemon/gpucc)

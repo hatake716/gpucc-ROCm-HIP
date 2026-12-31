@@ -197,6 +197,14 @@ __device__ __forceinline__ T gpu_load_acquire_agent(const T* p) {
     return __hip_atomic_load(const_cast<T*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
+__device__ __forceinline__ void gpu_inv_scalar_cache() {
+    __builtin_amdgcn_s_dcache_inv();
+}
+
+__device__ __forceinline__ uint32_t gpu_atomic_or_release_agent(uint32_t* p, uint32_t v) {
+    return __hip_atomic_fetch_or(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
 __device__ __forceinline__ uint32_t gpu_get_smid() {
 #ifdef __AMDGCN_CUMODE__
     // In CU mode on GFX11, bit 0 is cu_id; shifting right by 1 maps each WGP uniquely into [0..127].
@@ -229,6 +237,12 @@ __device__ __forceinline__ T gpu_load_relaxed_agent(const T* p) {
 template <typename T>
 __device__ __forceinline__ T gpu_load_acquire_agent(const T* p) {
     return *((const volatile T*)p);
+}
+
+__device__ __forceinline__ void gpu_inv_scalar_cache() {}
+
+__device__ __forceinline__ uint32_t gpu_atomic_or_release_agent(uint32_t* p, uint32_t v) {
+    return atomicOr(p, v);
 }
 
 __device__ __forceinline__ uint32_t gpu_get_smid() {

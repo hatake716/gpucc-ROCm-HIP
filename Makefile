@@ -69,6 +69,8 @@ test: all
 	./build/gpucc tests/c99_torture.c -lm -o build/test_c99_torture && ./build/test_c99_torture
 	@echo "==> Running kernel features test suite..."
 	./build/gpucc -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features && ./build/test_kernel_features
+	@echo "==> Running kernel features test suite (-fno-PIE CF_KERNEL_MODEL)..."
+	./build/gpucc -D__GNUC__=13 -DTEST_KERNEL_MODEL_IF_MERGE -funsigned-char -fno-PIE -c tests/kernel_features_test.c -o build/test_kernel_features_km.o && $(CC) -no-pie build/test_kernel_features_km.o -o build/test_kernel_features_km && ./build/test_kernel_features_km
 	@echo "==> Running inline asm torture suite..."
 	./build/gpucc tests/asm_torture.c -o build/test_asm_torture && ./build/test_asm_torture
 	@echo "==> All test suites passed!"

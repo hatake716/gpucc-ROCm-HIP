@@ -96,6 +96,72 @@ int test_kernel_builtins(int runtime_x) {
     if (__builtin_strlen(buf) != 6) fails++;
     if (__builtin_memcmp(buf, "kernel", 7) != 0) fails++;
 
+    // Regression test for Linux `for_class_mod_mem_type`: parenthesized loop vars
+    // (`enum T (type) = 0; ...; (type)++`) must NOT remain const-folded across iterations.
+    enum mod_mem_t {
+        MM_TEXT = 0, MM_DATA = 1, MM_RODATA = 2, MM_RO_AFTER_INIT = 3,
+        MM_INIT_TEXT = 4, MM_INIT_DATA = 5, MM_INIT_RODATA = 6, MM_NUM = 7
+    };
+    int text_mask = 0, data_mask = 0;
+    for (enum mod_mem_t (t) = 0; (t) < MM_NUM; (t)++) {
+        if ((t) == MM_TEXT || (t) == MM_INIT_TEXT)
+            text_mask |= (1 << (t));
+    }
+    for (enum mod_mem_t (t) = 0; (t) < MM_NUM; (t)++) {
+        if (!((t) == MM_TEXT || (t) == MM_INIT_TEXT))
+            data_mask |= (1 << (t));
+    }
+    if (text_mask != ((1 << 0) | (1 << 4))) fails++;
+    if (data_mask != ((1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6))) fails++;
+
+    // Also verify prefix `++(v)`, `&(v)`, `(v) += 2`, and inline asm output `"+r"(v)` in loops.
+    int pv = 0, psum = 0;
+    while (pv < 5) {
+        if (pv == 3) psum += 100;
+        ++(pv);
+    }
+    if (psum != 100 || pv != 5) fails++;
+
+    int av = 0, asum = 0;
+    for (int k = 0; k < 4; k++) {
+        int *p = &(av);
+        if (av == 2) asum += 50;
+        (*p)++;
+    }
+    if (asum != 50 || av != 4) fails++;
+
+    int asm_v = 0, asm_sum = 0;
+    for (int k = 0; k < 4; k++) {
+        if (asm_v == 2) asm_sum += 25;
+        __asm__ volatile("addl $1, %0" : "+r"(asm_v));
+    }
+    if (asm_sum != 25 || asm_v != 4) fails++;
+
+    // Regression test for block-scope static `__ADDRESSABLE`-style pointer with
+    // `__used__` and `__section__` attributes after `*` in pointer declarator.
+    static const void * __attribute__((__used__)) __attribute__((__section__(".rodata.addr_keep")))
+        addr_keep_ptr = (const void *)&test_kernel_builtins;
+    (void)addr_keep_ptr;
+
+#ifdef TEST_KERNEL_MODEL_IF_MERGE
+    // Regression test for `dma_direct_alloc` pattern: forward `goto` inside an
+    // unrelated `if` must not poison constant propagation of untouched locals.
+    extern void __gpucc_unreachable_dma_uncached(void);
+    int keep_false = 0;
+    int jumped_val = 0;
+    if (runtime_x > 100) {
+        if (runtime_x > 200) {
+            jumped_val = 1;
+            goto skip_mid;
+        }
+        return fails + 1000;
+    }
+skip_mid:
+    jumped_val += 0;
+    if (keep_false)
+        __gpucc_unreachable_dma_uncached();
+#endif
+
     return fails;
 }
 

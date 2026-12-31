@@ -1294,6 +1294,10 @@ struct HostVfsBuilder {
             if (direct_freq[h] < min_df) continue;
             if (forced_bs[h >> 6] & (1ULL << (h & 63u))) continue;
             if (files[h].guard_hash == 0) continue;
+            if (!force_fids.empty()) {
+                std::string hp(paths_buf.data() + files[h].path_off, files[h].path_len);
+                if (hp.find("/include/") == std::string::npos && hp.rfind("include/", 0) != 0) continue;
+            }
             int32_t sl = uniq_hdr_slot[h];
             if (sl < 0) continue;
             const uint64_t* bs = hdr_closures.data() + (size_t)sl * W;

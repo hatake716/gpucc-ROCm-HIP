@@ -1387,7 +1387,26 @@ struct ConstEval {
                     }
                     p--;
                 }
-            } else if (tk == TK_STR || tk == TK_INC || tk == TK_DEC || tk == TK_ARROW || tk == TK_DOT ||
+            } else if (tk == TK_STR) {
+                uint32_t q = p + 1;
+                while (q < arg_e && cur.kinds[q] == TK_STR) q++;
+                if (q < arg_e && cur.kinds[q] == TK_LBRACK) {
+                    int bd = 1; uint32_t b = q + 1;
+                    while (b < arg_e && bd > 0) {
+                        if (cur.kinds[b] == TK_LBRACK) bd++;
+                        else if (cur.kinds[b] == TK_RBRACK) bd--;
+                        b++;
+                    }
+                    if (bd == 0) {
+                        uint32_t rb = b - 1;
+                        if (q + 1 < rb && check_const_p_range(q + 1, rb, cdep + 1)) {
+                            p = rb;
+                            continue;
+                        }
+                    }
+                }
+                return false;
+            } else if (tk == TK_INC || tk == TK_DEC || tk == TK_ARROW || tk == TK_DOT ||
                        tk == TK_LBRACK || tk == TK_LBRACE || (tk >= TK_ASSIGN && tk <= TK_OR_ASSIGN)) {
                 return false;
             }
@@ -1424,6 +1443,40 @@ struct ConstEval {
             cur.pos++;
             last_ct = 2;
             return (int64_t)dv;
+        }
+        if (k == TK_STR) {
+            uint32_t sp_s = cur.pos;
+            bool is_wide = false;
+            while (cur.kind() == TK_STR) {
+                if (cur.tok_flags() & TF_WIDE) is_wide = true;
+                cur.pos++;
+            }
+            uint32_t sp_e = cur.pos;
+            if (cur.kind() != TK_LBRACK) { failed = true; last_ct = 0; return 0; }
+            cur.pos++;
+            int64_t idx = eval_cond();
+            cur.match(TK_RBRACK);
+            if (failed || is_wide || idx < 0) { failed = true; last_ct = 0; return 0; }
+            int64_t bpos = 0;
+            bool found_b = false;
+            int ch_val = 0;
+            for (uint32_t tp = sp_s; tp < sp_e && !found_b; tp++) {
+                const char* s = cur.src + cur.offs[tp];
+                uint32_t l = cur.lens[tp];
+                uint32_t i = 1u;
+                uint32_t end = (l > 0u) ? (l - 1u) : 0u;
+                while (i < end) {
+                    int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, end)) : (unsigned char)s[i++];
+                    if (bpos == idx) { ch_val = ch & 0xFF; found_b = true; break; }
+                    bpos++;
+                }
+            }
+            if (!found_b) {
+                if (bpos == idx) ch_val = 0;
+                else { failed = true; last_ct = 0; return 0; }
+            }
+            last_ct = 0;
+            return (env.compile_flags & CF_UNSIGNED_CHAR) ? (int64_t)(uint8_t)ch_val : (int64_t)(int8_t)ch_val;
         }
         if (k == TK_IDENT) {
             if (ltabs) {
@@ -1516,13 +1569,26 @@ struct ConstEval {
                 uint32_t save = cur.pos;
                 cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                 uint32_t end_p = (cur.pos > save) ? (cur.pos - 1) : save;
-                // O(1) fast path for Linux `BUILD_BUG_ON_ZERO(e)` == `sizeof(struct { int : (-!!(e)); })` == 0!
-                if (!is_al && save + 7 < end_p &&
+                // O(1) fast path for Linux `BUILD_BUG_ON_ZERO(e)` == `sizeof(struct { int : (-!!(e)); })` == 0
+                // and Linux 7.4 `sizeof(struct { _Static_assert(...); })` == 0!
+                if (!is_al && save + 5 < end_p &&
                     cur.kinds[save + 1] == TK_STRUCT && cur.kinds[save + 2] == TK_LBRACE &&
-                    cur.kinds[save + 3] == TK_INT_KW && cur.kinds[save + 4] == TK_COLON &&
-                    cur.kinds[save + 5] == TK_LPAREN && cur.kinds[save + 6] == TK_MINUS &&
                     cur.kinds[end_p - 1] == TK_RBRACE) {
-                    return 0;
+                    if (save + 7 < end_p && cur.kinds[save + 3] == TK_INT_KW && cur.kinds[save + 4] == TK_COLON &&
+                        cur.kinds[save + 5] == TK_LPAREN && cur.kinds[save + 6] == TK_MINUS) {
+                        return 0;
+                    }
+                    if (cur.kinds[save + 3] == TK_STATIC_ASSERT) {
+                        bool only_sa = true;
+                        int pd = 0, bd = 0;
+                        for (uint32_t q = save + 4; q < end_p - 1; q++) {
+                            uint8_t qk = cur.kinds[q];
+                            if (qk == TK_LPAREN) pd++; else if (qk == TK_RPAREN) pd--;
+                            else if (qk == TK_LBRACE) bd++; else if (qk == TK_RBRACE) bd--;
+                            else if (pd == 0 && bd == 0 && qk == TK_SEMI && q + 1 < end_p - 1) { only_sa = false; break; }
+                        }
+                        if (only_sa) return 0;
+                    }
                 }
                 TokCursor tc{cur.ts, save + 1, end_p, cur.dscr};
                 uint32_t tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);

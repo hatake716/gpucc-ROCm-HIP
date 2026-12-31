@@ -1752,7 +1752,9 @@ __device__ __noinline__ int cand_try_fast_arith(
                 } else {
                     return 0; // non-const var/func!
                 }
-            } else if (k == TK_STR || k == TK_INC || k == TK_DEC || k == TK_LBRACE) {
+            } else if (k == TK_STR) {
+                return -1; // defer `"..."[idx]` to ConstEval
+            } else if (k == TK_INC || k == TK_DEC || k == TK_LBRACE) {
                 return 0;
             } else {
                 return -1; // sizeof, cast keyword, __builtin_*, etc.
@@ -3466,10 +3468,26 @@ __global__ void k_par_plan_splits(
             bool mdecl = (q < blk_rb) && par_is_possible_decl_start(kinds, q, blk_rb);
             bool is_term = (k_after_lbl == TK_RETURN || k_after_lbl == TK_GOTO || k_after_lbl == TK_BREAK || k_after_lbl == TK_CONTINUE);
             if (!par_advance_stmt(kinds, match, p, blk_rb, 0) || p <= st) { ok_walk = false; break; }
-            // Treat `x &= const_zero;` (Linux `ia32_frame &= ...` / `ia32_fxstate &= ...`) as a PAR_SEQ barrier
-            // so it executes in the skeleton before snapshot_par_state!
-            if (!mdecl && q + 1u < p && __ldg(kinds + q) == TK_IDENT && __ldg(kinds + q + 1u) == TK_AND_ASSIGN) {
-                mdecl = true;
+            // Treat `x &= const_zero;` (Linux `ia32_frame &= ...` / `ia32_fxstate &= ...`) and
+            // short constant scalar assignments (`sig_symb = ENUM;` / `punc = ENUM;`) as PAR_SEQ barriers
+            // so they execute in the skeleton before snapshot_par_state!
+            if (!mdecl && q + 1u < p && __ldg(kinds + q) == TK_IDENT) {
+                uint8_t opk = __ldg(kinds + q + 1u);
+                if (opk == TK_AND_ASSIGN) {
+                    mdecl = true;
+                } else if (opk == TK_ASSIGN && (p - q) <= 6u && p > q + 3u && __ldg(kinds + p - 1u) == TK_SEMI) {
+                    bool simple_rhs = true;
+                    for (uint32_t rk = q + 2u; rk + 1u < p; rk++) {
+                        uint8_t kk = __ldg(kinds + rk);
+                        if (!(kk == TK_INT || kk == TK_CHAR || kk == TK_IDENT ||
+                              kk == TK_MINUS || kk == TK_PLUS || kk == TK_TILDE ||
+                              kk == TK_LPAREN || kk == TK_RPAREN)) {
+                            simple_rhs = false;
+                            break;
+                        }
+                    }
+                    if (simple_rhs) mdecl = true;
+                }
             }
             s_cs[n_stmts] = st;
             s_ce[n_stmts] = p;
@@ -3548,7 +3566,13 @@ __global__ void k_par_plan_splits(
                     cur_r0 = (i < n_stmts && (s_fl[i] & 1u)) ? (i + 1u) : i;
                 }
             }
-            if (best_rlen >= par_min_region && best_rlen * 3u >= fj.tok_len && (best_r1 - best_r0) >= 2u) {
+            uint32_t max_st = 0u;
+            for (uint32_t i = best_r0; i < best_r1; i++) {
+                uint32_t sl = s_ce[i] - s_cs[i];
+                if (sl > max_st) max_st = sl;
+            }
+            if (best_rlen >= par_min_region && (best_rlen - max_st) >= 256u &&
+                best_rlen * 3u >= fj.tok_len && (best_r1 - best_r0) >= 2u) {
                 uint32_t m = best_r1 - best_r0;
                 for (uint32_t i = 0; i < m; i++) {
                     s_cs[i] = s_cs[best_r0 + i];
@@ -4633,7 +4657,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         run_full_func(pd.jid, &pd);
         __threadfence();
         if (pd.skel_ok && pd.num_chunks > 0u) {
-            atomicOr(&d_par_sched[2u + (pf >> 5)], 1u << (pf & 31u));
+            gpu_atomic_or_release_agent(&d_par_sched[2u + (pf >> 5)], 1u << (pf & 31u));
             __threadfence();
         }
         atomicAdd(&d_par_sched[1u], 1u);
@@ -4730,6 +4754,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) {
                 uint32_t m = gpu_load_acquire_agent(&d_par_sched[2u + w]);
                 if (!m) continue;
+                gpu_inv_scalar_cache();
                 uint32_t b = (uint32_t)(__ffs((int)m) - 1);
                 uint32_t pf = (w << 5) | b;
                 uint32_t c = atomicAdd(&d_par_sched[32u + pf], 1u);
@@ -5088,8 +5113,27 @@ __global__ void k_post_ir_finalize(
     if (fc == 0) return;
     uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
     __shared__ uint32_t s_live_asm;
-    if (tid == 0) s_live_asm = 0;
+    __shared__ PostIrStaticSpan s_dead_svars[512];
+    __shared__ uint32_t s_n_dead;
+    if (tid == 0) { s_live_asm = 0; s_n_dead = 0u; }
     __syncthreads();
+    if (env.num_data_relocs > 0u) {
+        for (uint32_t s = tid; s < nsyms; s += blockDim.x) {
+            const SymRec& sym = env.syms[s];
+            if (sym.kind == SYM_VAR && sym.is_defined && sym.linkage == LINK_STATIC &&
+                (sym.section == SEC_DATA || sym.section == SEC_RODATA) &&
+                (sym.is_referenced & 4u) == 0u && sym.val >= 0) {
+                uint32_t tid_t = sym.type_id;
+                uint32_t sz = (tid_t < env.max_types) ? env.types[tid_t].size : 0u;
+                if (sz > 0u) {
+                    uint32_t idx = atomicAdd(&s_n_dead, 1u);
+                    if (idx < 512u) {
+                        s_dead_svars[idx] = { s, (uint32_t)sym.val, (uint32_t)sym.val + sz, sym.section, {0,0,0} };
+                    }
+                }
+            }
+        }
+    }
     uint32_t my_asm = 0;
     for (uint32_t i = tid; i < fc; i += blockDim.x) {
         FuncJob& fj = d_jobs[fs + i];
@@ -5110,11 +5154,22 @@ __global__ void k_post_ir_finalize(
     if (tid == 0) {
         if (env.num_data_relocs > 0u) {
             uint32_t ndr = env.num_data_relocs;
+            uint32_t n_dead = (s_n_dead < 512u) ? s_n_dead : 512u;
             uint32_t w = 0u;
             for (uint32_t k = 0u; k < ndr; k++) {
                 const RelocRec& rr = env.data_relocs[k];
                 bool drop = false;
                 if (rr.type == 0u) drop = true;
+                if (!drop && n_dead > 0u && (rr.src_sec == SEC_DATA || rr.src_sec == SEC_RODATA)) {
+                    for (uint32_t m = 0u; m < n_dead; m++) {
+                        if (s_dead_svars[m].sec == rr.src_sec &&
+                            rr.offset >= s_dead_svars[m].start &&
+                            rr.offset < s_dead_svars[m].end) {
+                            drop = true;
+                            break;
+                        }
+                    }
+                }
                 if (!drop && (rr.src_sec == SEC_DATA || rr.src_sec == SEC_RODATA) &&
                     rr.target_kind == REL_SYM && rr.target_id < nsyms) {
                     const SymRec& ts = env.syms[rr.target_id];
@@ -7045,7 +7100,7 @@ void gpu_run_backend_arch_d(
     }
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (tr) CUDA_CHECK(cudaEventRecord(ee_0));
-    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs);
+    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, d_reloc_arena, total_funcs, ts.d_src, d_elf_out, d_elf_szs);
     if (tr) CUDA_CHECK(cudaEventRecord(ee_1));
     size_t tb_e = 0;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_e, d_elf_szs, d_elf_offs, num_tus + 1));

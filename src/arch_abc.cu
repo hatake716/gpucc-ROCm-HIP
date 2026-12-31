@@ -213,7 +213,7 @@ void gpu_run_backend_arch_c(
     CUDA_CHECK(cudaMemset(d_elf_szs, 0, sizeof(uint32_t) * (num_tus + 1)));
 
     CUDA_CHECK(cudaEventRecord(ev0));
-    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs);
+    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, d_reloc_arena, total_funcs, ts.d_src, d_elf_out, d_elf_szs);
 
     size_t tb_e = 0;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_e, d_elf_szs, d_elf_offs, num_tus + 1));
@@ -535,7 +535,7 @@ static void run_arch_ab_common(
     CUDA_CHECK(cudaMemset(d_elf_szs, 0, sizeof(uint32_t) * (num_tus + 1)));
 
     CUDA_CHECK(cudaEventRecord(ev0));
-    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_raw_jobs, num_tus * MAX_JOBS_TU, ts.d_src, d_elf_out, d_elf_szs);
+    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_raw_jobs, d_reloc_arena, num_tus * MAX_JOBS_TU, ts.d_src, d_elf_out, d_elf_szs);
     size_t tb_e = 0;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_e, d_elf_szs, d_elf_offs, num_tus + 1));
     void* d_tmp = nullptr;

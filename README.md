@@ -53,6 +53,32 @@
 
 また、カスタムカーネル **`Ringo v4`（`7.4.0-ringo4`）** でも built-in C `2,562 / 2,562` TU を **`29.172 s`**（137 フラグ群, `objtool fail=0`, `bzImage = 19,727,360 B` vs CPU `18,981,888 B`）で構築し、QEMU/KVM での完全一致を確認しています（詳細: [docs/rocm-hip.md](docs/rocm-hip.md), [docs/linux-7.4.md](docs/linux-7.4.md)）。
 
+さらに純 C 版カーネル構成 **`Ringo v4` (`7.4.0-ringo4-gpucc`)** では、built-in C `2,567 / 2,567` TU（`34.999 s`, `142` フラグ群, `true_symless = 0`, `vmlinux = 105,487,000 B`, `bzImage = 19,436,544 B`）に加え、in-tree ローダブルモジュール **`10,852 / 10,852` リーフ C TU**（`421.123 s`, `1,543` フラグ群）・`*.mod.c` / `scripts/module-common.c` **`4,465 / 4,465` TU**（GPU `.o` 上書き `0`、`modpost` 未解決エラー `0`、`6.873 s`、`4,464 / 4,464` `.ko` リンク `12.670 s`）、および out-of-tree モジュール `v4l2loopback`（`3` GPU `.o` TU → `138,480 B`, `vermagic` OK）を含む **全 `4,465` `.ko` モジュール / 合計 `17,887` C TU を失敗 `0` で GPU 一括構築** し、QEMU/KVM 実起動検証（`3.509 s`, `DMESG_ERRORS = 0`, `fatal_lines = 0`）にて GPU ビルド済みローダブルモジュール（`zram`, `v4l2loopback`, `sch_cake`）のライブ `modprobe`、`ntsync`、`bore-io`、`ringo_teo`、`cgroup2`、`loopback`、`tmpfs`、`ext4` および `WORKLOAD_HASH` 完全一致を確認しました。
+
+---
+
+## 最新の主な更新内容
+
+- **プリプロセッサ大規模化・C23 `__VA_OPT__` 対応 (`src/gpu_preprocess.cuh`, `src/host_vfs.hpp`)**:
+  - C23 `__VA_OPT__(...)` を再帰 (`pp_substitute_and_expand`)・反復 (`pp_expand_iter` / `POP_SUBST_VAOPT`) 双方で実装し、`__VA_OPT__` を含むマクロの非互換高速パス (`VMD_FUNC_NO_RESCAN` / `VMD_CALL_WRAPPER`) を自動抑止しました。
+  - マクロハッシュチェーン索引を 16-bit から 24-bit へ拡張（`PpMacroVer` 16 バイトレイアウト維持、`PP_MAX_MACROS_HARD = 0xFFFFFE`）し、大規模ドライバ向けに `pp_choose_max_macros_per_tu()` で TU あたり最大 `589,824` マクロ（PCH `393,216`）まで動的にスケールするよう強化しました。
+  - 大規模マクロ展開チャンク向けの遅延リトライパス（`huge_mode`: 最大展開スタック深度 `128`、スクラッチ `48 MiB`、ワーカー出力 `16 MiB`）と `PpSpanSkip` コンパクションを追加しました。
+  - `-include` 強制ヘッダ指定時は Multi-PCH 候補を `include/` 配下に限定し、ドライバ固有ローカルヘッダによる PCH 汚染を防止しました。
+- **コード生成・定数評価・インラインアセンブリ改善 (`src/gpu_func_codegen.cuh`, `src/gpu_decl_pass.cuh`, `src/arch_d.cu`)**:
+  - `is_token_lval_mut()` を追加し、括弧付き左辺値（`(type)++`, `++(v)`, `&(v)`, `(v) = ...`）および GNU インラインアセンブリ出力／入出力オペランド（`"=..."(v)` / `"+..."(v)`）を検出してループ内定数伝播の誤畳み込みを修正しました（Linux `for_class_mod_mem_type` / `strict_rwx.o` での `MOD_DATA` 権限破壊を解消。`last_inval_ts` 追跡およびスキャン上限 `16384` 拡張を含む）。
+  - カーネルモデル（`-fno-PIE` / `CF_KERNEL_MODEL`）の `if` / `else if` / `else` 定数ローカル状態マージを実装し、前方 `goto` を含む分岐でも未変更ローカルの定数伝播を維持（`dma_direct_alloc` パターン対応）、さらに整数幅切り詰め・定数偽 `for` ループ除去を追加しました。
+  - インラインアセンブリのテンプレート展開を `AsmStrCursor` によるストリーミング方式へ刷新し、従来の `4 KB` / `8 KB` 固定バッファ切り詰め制限を撤廃しました。
+  - 文字列リテラル添字（`"..."[idx]`、`CF_UNSIGNED_CHAR` 対応）および Linux 7.4 の `sizeof(struct { _Static_assert(...); }) == 0` の定数評価に対応しました。
+  - ブロックスコープ `static` 変数宣言でポインタ宣言子に付与された `__used__` / `__section__` / アライメント属性を正しく伝播（`__ADDRESSABLE` 等を保持）するよう修正しました。
+  - 並列関数分割（`k_par_plan_splits`）で短定数代入バリア・分割最小長ガード・チャンク内 `&&label` 解決検証を追加し、`k_post_ir_finalize` で未参照 `static` 変数のデータリロケーションを除去しました。
+- **ELF シンボルテーブル最適化 (`src/gpu_elf.cuh`, `src/arch_abc.cu`, `src/arch_d.cu`)**:
+  - `k_elf_layout_tus` へ `d_reloc_arena` を渡し、実際のコード／データリロケーションから参照される外部シンボルのみをマーク（`is_referenced |= 32u`）して未参照ヘッダ `extern` を `.symtab` / `.strtab` から除外しました。チェーンエイリアス解決 Pass 2 もシンボルカウント前に実行するよう修正し、ELF サイズとモジュールリンク・`modpost` 負荷を削減しています。
+- **AMDGPU (ROCm / HIP) 実行安定性の強化 (`src/main.cu`, `src/gpu_compat.cuh`, `src/arch_d.cu`)**:
+  - HIP ビルド時の既定デバイススタックサイズ（`cudaLimitStackSize`）を `49,152` → `131,072` バイトへ引き上げ（環境変数 `GPUCC_STACK_SIZE` で `16384..196608` の調整に対応）、大規模関数コンパイル時の動的スタック溢れによる GPU フォールト／ハングを解消しました。
+  - `k_arch_d_parse_to_ir` の並列ワークスティーリング同期に `gpu_atomic_or_release_agent()`（agent スコープ release）および `gpu_inv_scalar_cache()`（`__builtin_amdgcn_s_dcache_inv()`）を追加し、AMDGPU スカラキャッシュの可視性を保証しました。
+- **回帰テストの拡充 (`tests/kernel_features_test.c`, `Makefile`)**:
+  - 括弧付きループ変数（`for_class_mod_mem_type`）・`++(v)`・`&(v)`・`"+r"(v)`・ブロックスコープ `static` `__ADDRESSABLE` ポインタ属性・`-fno-PIE` (`CF_KERNEL_MODEL`) `if` マージ前方 `goto` パターンの回帰テストを追加し、`make test` で通常モードと `-fno-PIE` (`CF_KERNEL_MODEL`) モード双方を検証します。
+
 ---
 
 ## 導入方法（詳細）
@@ -100,9 +126,10 @@ nix develop . --command bash -lc 'make -j$(nproc) && make test'
 nix develop . --command bash -lc 'make -j$(nproc) GPU_ARCH=gfx1100 && make test'
 ```
 
-`make test` を実行すると以下 3 本のテストスイートが GPU でコンパイル・実行され、全件パスすることを確認できます。
+`make test` を実行すると以下 4 回のテストスイートが GPU でコンパイル・実行され、全件パスすることを確認できます。
 - `tests/c99_torture.c` -> `C99 TORTURE SUITE: 39 PASSED, 0 FAILED`
 - `tests/kernel_features_test.c` -> `KERNEL FEATURES TEST: ALL PASSED`
+- `tests/kernel_features_test.c` (`-fno-PIE` `CF_KERNEL_MODEL`) -> `KERNEL FEATURES TEST: ALL PASSED`
 - `tests/asm_torture.c` -> `INLINE ASM TORTURE SUITE: ALL PASSED`
 
 ### 3. 方法 B: Nix を使わない一般的な Linux での導入手順
@@ -207,6 +234,8 @@ python3 scripts/test_linux_7_4.py --phase qemu --extra-gpu-boots 2  # QEMU/KVM �
   `ROCM_DEVICE_LIB_PATH`（`amdgcn/bitcode` ディレクトリ）、`HIPCUB_INCLUDE`、`ROCPRIM_INCLUDE` を `make` 引数で明示指定してください。
 - **`as` が見つからないエラーが出る場合**:
   GNU `binutils` の `as` に `PATH` が通っているか確認するか、`GPUCC_AS=/path/to/as` を設定してください。
+- **大規模関数コンパイル時に GPU スタック不足が起きる場合**:
+  HIP ビルド時は既定で `cudaLimitStackSize = 131072` バイトを確保していますが、非常に深い／巨大な関数をコンパイルする場合は `GPUCC_STACK_SIZE` 環境変数（`16384`〜`196608` バイト）で調整できます。
 
 ---
 

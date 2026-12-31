@@ -133,3 +133,27 @@ Beyond Ringo v4, `gpucc` has been verified against **official upstream Linux 7.4
 - **QEMU/KVM Parity (`all_passed: true`)**: All **44 / 44** subsystem and hash checks match **100% bit-identically** across the CPU build and **3 consecutive GPU boots** with `DMESG_ERRORS = 0` and `CONSOLE_FATALS = 0` — covering `CGROUP2`, `LOOPBACK_V4`, `DUMMY_NET`, `TMPFS`, `OVERLAYFS`, `LOOP_EXT2`, `EXT4_NVME`, `EXT4_VIRTIO`, `VIRTIO_RNG`, `NTSYNC`, `TCP_V4`/`V6`, `UDP_V4`, `AF_ALG` (`sha256`/`cbc(aes)`), `IO_URING`, `IPC_EVENT`, `FUTEX_SMP`, `NAMESPACES`, `SECCOMP`, `MMAP_COW`, `PCI_HASH`, `PROC_FS_HASH`, `CRYPTO_LIST_HASH`, and `WORKLOAD_HASH`.
 
 See [docs/linux-7.4.md](linux-7.4.md) for the full compiler fix summary (computed `goto *`, `_Generic` `typeof()` postfix consumption, GPU IR arena compaction, C99 brace-elision, dynamic `offsetof()` checks), benchmark tables, and complete SHA-256 digests.
+
+---
+
+## Full Built-in + Loadable Kernel Modules Verification (`7.4.0-ringo4-gpucc`)
+
+Beyond built-in `vmlinux`, `gpucc` has been scaled and verified on a full pure-C **`7.4.0-ringo4-gpucc`** kernel + module build (including `4,464` in-tree `.ko` modules and out-of-tree `v4l2loopback.ko`) plus live `modprobe` in QEMU/KVM:
+
+### Key Compiler & HIP Scaling Updates
+- **Preprocessor (`src/gpu_preprocess.cuh`, `src/host_vfs.hpp`)**: Implemented C23 `__VA_OPT__` (`pp_substitute_and_expand` + `pp_expand_iter` / `POP_SUBST_VAOPT`) while guarding incompatible fast-path flags (`VMD_FUNC_NO_RESCAN`, `VMD_CALL_WRAPPER`); widened macro hash chains from 16-bit to 24-bit (`PP_MAX_MACROS_HARD = 0xFFFFFE`) with dynamic scaling up to `589,824` macros/TU (`393,216` PCH) via `pp_choose_max_macros_per_tu()`; added `huge_mode` deferred giant-chunk retry (`GIANT_MAX_STK = 128`, `48 MiB` scratch, `16 MiB` worker output) with `PpSpanSkip` compaction; and restricted Multi-PCH candidates to `include/` when forced `-include` headers are present.
+- **Codegen, ConstEval & Inline ASM (`src/gpu_func_codegen.cuh`, `src/gpu_decl_pass.cuh`, `src/arch_d.cu`)**: Added `is_token_lval_mut()` for parenthesized loop lvalues (`(type)++`, `++(v)`, `&(v)`, `(v) = ...`) and GNU asm output/inout constraints (`"=..."(v)` / `"+..."(v)`) alongside `last_inval_ts` tracking and `16384`-token invalidation scans; added `CF_KERNEL_MODEL` (`-fno-PIE`) `if`-merge preserving untouched constant locals across forward `goto` branches; replaced fixed `4 KB` / `8 KB` asm template buffers with streaming `AsmStrCursor`; added `"..."[idx]` (`CF_UNSIGNED_CHAR`) and `sizeof(struct { _Static_assert(...); })` const-eval; propagated `__used__` / `__section__` / alignment attributes on block-scope `static` pointer declarators; hardened `k_par_plan_splits` / `&&label` validation; and pruned unreferenced `static` data relocations in `k_post_ir_finalize`.
+- **ELF `.symtab` Pruning (`src/gpu_elf.cuh`, `src/arch_abc.cu`, `src/arch_d.cu`)**: Passed `d_reloc_arena` into `k_elf_layout_tus` to mark only relocation-referenced external symbols (`is_referenced |= 32u`) and resolved chained aliases prior to symbol counting.
+- **AMDGPU HIP Hardening (`src/main.cu`, `src/gpu_compat.cuh`, `src/arch_d.cu`)**: Raised default HIP `cudaLimitStackSize` from `49,152` to `131,072` bytes (tunable via `GPUCC_STACK_SIZE` in `16384..196608`) and added `gpu_atomic_or_release_agent()` + `gpu_inv_scalar_cache()` (`__builtin_amdgcn_s_dcache_inv()`) to `k_arch_d_parse_to_ir`.
+- **Regression Coverage (`tests/kernel_features_test.c`, `Makefile`)**: Added parenthesized loop, inline-asm output, `__ADDRESSABLE` block-static attribute, and `-fno-PIE` (`CF_KERNEL_MODEL`) `if`-merge tests run by `make test`.
+
+### Measured Full-Module Build & QEMU Results (`7.4.0-ringo4-gpucc`)
+
+| Stage | Result |
+|---|---|
+| **Built-in C TUs (`142` groups)** | `2,567 / 2,567` OK (`0` fail, `34.999 s` GPU compile, `27.552 s` link, `true_symless = 0`, `vmlinux = 105,487,000 B`, `bzImage = 19,436,544 B`) |
+| **In-Tree Module Leaf C TUs (`1,543` groups)** | `10,852 / 10,852` OK (`0` fail, `421.123 s`) |
+| **`modpost` + `.mod.c` / `.ko` Link** | `4,465 / 4,465` `.mod.c`/`module-common.c` GPU `.o` OK (`0` overwritten), `modpost` `6.873 s` (`0` unresolved), `4,464 / 4,464` `.ko` linked (`12.670 s`) |
+| **Out-of-Tree `v4l2loopback`** | `3` GPU `.o` TUs → `v4l2loopback.ko` (`138,480 B`, `vermagic_ok = true`) |
+| **Total GPU Compilation Scale** | **`17,887` C TUs / `4,465` staged `.ko` modules (`0` failures)** |
+| **QEMU/KVM Live Boot & `modprobe`** | `3.509 s` (`rc = 0`, `DMESG_ERRORS = 0`, `fatal_lines = 0`), live `zram` / `v4l2loopback` / `sch_cake` `modprobe` PASS, `NTSYNC`, `BORE_IO`, `RINGO_TEO`, `CGROUP2`, `LOOPBACK`, `TMPFS`, `EXT4`, `WORKLOAD_HASH = 926201c2...71fb67da` |

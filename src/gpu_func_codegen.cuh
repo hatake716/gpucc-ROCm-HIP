@@ -173,6 +173,10 @@ struct FuncScratch {
     uint32_t          ret_patches[FC_MAX_RETS];
     uint32_t          if_end_jmps[512];
     ConstMemoEntry    const_memo[256];
+    uint8_t           if_pre_kk[64];
+    uint8_t           if_mrg_kk[64];
+    int64_t           if_pre_val[64];
+    int64_t           if_mrg_val[64];
     char              asm_tpl[4096];
     char              asm_inst[8192];
     DeclScratch       dscr;
@@ -352,6 +356,7 @@ struct FuncCompilerT {
     uint32_t     const_local_gen;     // bumped when a new known_kind==1 local is added
     uint32_t     last_inval_gen;      // const_local_gen at last scan
     uint32_t     last_inval_end;      // exclusive token end already scanned for last_inval_gen
+    const TokenStreamSoA* last_inval_ts; // TokenStreamSoA that last_inval_end belongs to
     uint32_t     const_memo_epoch;    // bumped whenever cur.ts or any known_kind==1 local changes
     uint32_t     cache_epoch;         // epoch for field_cache & sym_cache (zero per-func clears!)
     int32_t      err_code;
@@ -364,6 +369,7 @@ struct FuncCompilerT {
     uint64_t     neq_field_hash;
     int64_t      neq_const_val;
     int64_t      sw_excl_val;
+    bool         in_if_merge;
 #ifdef GPUCC_ARCH_D_ONLY
     ParFuncDesc*             par_desc;
     ParChunkResult*          par_chunk_res;
@@ -394,6 +400,33 @@ struct FuncCompilerT {
         const_local_bloom |= (1ULL << (sc->locals[idx].name_hash & 63u));
         if (num_const_locals < 64u) sc->const_local_list[num_const_locals++] = (uint16_t)idx;
         else num_const_locals = 65u; // overflow sentinel -> scan locals[]
+    }
+
+    __device__ __forceinline__ bool is_token_lval_mut(uint32_t p, uint32_t s, uint32_t e) const {
+        // Peel balanced parens around single identifier lvalues, e.g. `(type)++`, `++(type)`, `&(type)`, `(x) = 1`.
+        uint32_t id_lp = p, id_rp = p + 1u;
+        while (id_lp > s && id_rp < e &&
+               __ldg(cur.kinds + id_lp - 1u) == TK_LPAREN &&
+               __ldg(cur.kinds + id_rp) == TK_RPAREN) {
+            id_lp--;
+            id_rp++;
+        }
+        uint8_t pk = (id_lp > s) ? __ldg(cur.kinds + id_lp - 1u) : 0;
+        uint8_t nk = (id_rp < e) ? __ldg(cur.kinds + id_rp) : 0;
+        if ((pk == TK_AMP || pk == TK_INC || pk == TK_DEC) ||
+            (nk == TK_INC || nk == TK_DEC || (nk >= TK_ASSIGN && nk <= TK_OR_ASSIGN))) {
+            return true;
+        }
+        if (id_lp < p && pk == TK_STR) {
+            // GNU inline asm output/inout operand constraint: e.g. `"=r"(x)` or `"+m"(x)`.
+            uint32_t sl = __ldg(cur.lens + id_lp - 1u);
+            uint32_t so = __ldg(cur.offs + id_lp - 1u);
+            for (uint32_t si = 0; si < sl; si++) {
+                char ch = cur.src[so + si];
+                if (ch == '=' || ch == '+') return true;
+            }
+        }
+        return false;
     }
 
     __device__ __noinline__ void invalidate_mutated_locals(uint32_t s, uint32_t e) {
@@ -447,33 +480,39 @@ struct FuncCompilerT {
             return;
         }
         // Amortized O(N) scan: skip tokens already scanned for this exact const_local_gen!
-        uint32_t lim = (e - s > 4096u) ? (s + 4096u) : e;
+        uint32_t lim = (e - s > 16384u) ? (s + 16384u) : e;
         uint32_t scan_s = s;
-        if (last_inval_gen == const_local_gen && last_inval_end > s) {
+        if (last_inval_ts == cur.ts && last_inval_gen == const_local_gen && last_inval_end > s) {
             if (last_inval_end >= lim) {
                 if (prof) { prof->clk_inval += (clock64() - pt0); prof->cnt_inval++; }
                 return;
             }
             scan_s = last_inval_end;
         }
+        last_inval_ts = cur.ts;
         last_inval_gen = const_local_gen;
         last_inval_end = lim;
         if (prof) prof->toks_inval += (lim - scan_s);
         bool any_cleared = false;
         for (uint32_t p = scan_s; p < lim; p++) {
             if (__ldg(cur.kinds + p) == TK_IDENT) {
-                uint8_t pk = (p > s) ? __ldg(cur.kinds + p - 1) : 0;
-                uint8_t nk = (p + 1 < lim) ? __ldg(cur.kinds + p + 1) : 0;
-                bool mut = (pk == TK_AMP || pk == TK_INC || pk == TK_DEC) ||
-                           (nk == TK_INC || nk == TK_DEC || (nk >= TK_ASSIGN && nk <= TK_OR_ASSIGN));
-                if (mut) {
+                if (is_token_lval_mut(p, s, e)) {
+                    uint32_t id_lp = p, id_rp = p + 1u;
+                    while (id_lp > s && id_rp < e &&
+                           __ldg(cur.kinds + id_lp - 1u) == TK_LPAREN &&
+                           __ldg(cur.kinds + id_rp) == TK_RPAREN) {
+                        id_lp--;
+                        id_rp++;
+                    }
+                    uint8_t pk = (id_lp > s) ? __ldg(cur.kinds + id_lp - 1u) : 0;
+                    uint8_t nk = (id_rp < e) ? __ldg(cur.kinds + id_rp) : 0;
                     uint64_t vh = __ldg(cur.vals + p);
                     if (((cl_bloom >> (vh & 63u)) & 1ULL) == 0ULL) continue;
                     int32_t li = find_local(vh, cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p));
                     if (li >= 0 && sc->locals[li].known_kind == 1) {
                         bool keep_same = false;
-                        if (nk == TK_ASSIGN && pk != TK_AMP && pk != TK_INC && pk != TK_DEC && p + 2u < lim) {
-                            uint32_t rp = p + 2u;
+                        if (nk == TK_ASSIGN && pk != TK_AMP && pk != TK_INC && pk != TK_DEC && pk != TK_STR && id_rp + 1u < lim) {
+                            uint32_t rp = id_rp + 1u;
                             int64_t cv = 0; bool have_cv = false;
                             uint8_t rk0 = __ldg(cur.kinds + rp);
                             uint8_t rk1 = (rp + 1u < lim) ? __ldg(cur.kinds + rp + 1u) : TK_SEMI;
@@ -943,7 +982,9 @@ struct FuncCompilerT {
                             return 0;  // runtime global / func / unknown!
                         }
                     }
-                } else if (k == TK_STR || k == TK_FLOAT || k == TK_INC || k == TK_DEC ||
+                } else if (k == TK_STR) {
+                    return -1; // defer `"..."[idx]` to ConstEval
+                } else if (k == TK_FLOAT || k == TK_INC || k == TK_DEC ||
                            k == TK_LBRACE || k == TK_ASM || k == TK_GENERIC || k == TK_STAR || k == TK_AMP) {
                     return 0;
                 } else {
@@ -1073,6 +1114,19 @@ struct FuncCompilerT {
                         if (qk == TK_SEMI) { single_bf = false; break; }
                     }
                     if (single_bf) { out_val = 0; return memo_store(true, 0, 0); }
+                }
+                if (rb == pe - 2 && __ldg(cur.kinds + ps + 4) == TK_STATIC_ASSERT &&
+                    __ldg(cur.kinds + rb - 1) == TK_SEMI) {
+                    bool only_sa = true;
+                    for (uint32_t q = ps + 5; q + 1 < rb; q++) {
+                        uint8_t qk = __ldg(cur.kinds + q);
+                        if (qk == TK_LPAREN || qk == TK_LBRACE) {
+                            uint32_t m = __ldg(dm + q);
+                            if (m != UINT32_MAX && m < rb) { q = m; continue; }
+                        }
+                        if (qk == TK_SEMI) { only_sa = false; break; }
+                    }
+                    if (only_sa) { out_val = 0; return memo_store(true, 0, 0); }
                 }
             }
         }
@@ -1209,7 +1263,30 @@ struct FuncCompilerT {
                 }
                 return memo_store(false, 0, 0);
             }
-            if (k == TK_STR || k == TK_FLOAT || k == TK_INC || k == TK_DEC ||
+            if (k == TK_STR) {
+                uint32_t q = p + 1;
+                while (q < e && __ldg(cur.kinds + q) == TK_STR) q++;
+                if (q < e && __ldg(cur.kinds + q) == TK_LBRACK) {
+                    uint32_t rb = (dm && __ldg(dm + q) != UINT32_MAX && __ldg(dm + q) < e)
+                                  ? __ldg(dm + q) : UINT32_MAX;
+                    if (rb == UINT32_MAX) {
+                        int bd = 1; uint32_t r = q + 1;
+                        while (r < e && bd > 0) {
+                            uint8_t rk = __ldg(cur.kinds + r);
+                            if (rk == TK_LBRACK) bd++; else if (rk == TK_RBRACK) bd--;
+                            r++;
+                        }
+                        if (bd == 0) rb = r - 1;
+                    }
+                    int64_t dummy_idx = 0;
+                    if (rb != UINT32_MAX && q + 1 < rb && is_range_pure_const(q + 1, rb, dummy_idx, pdep + 1)) {
+                        p = rb;
+                        continue;
+                    }
+                }
+                return memo_store(false, 0, 0);
+            }
+            if (k == TK_FLOAT || k == TK_INC || k == TK_DEC ||
                 (k >= TK_ASSIGN && k <= TK_OR_ASSIGN) || k == TK_COMMA ||
                 k == TK_LBRACE || k == TK_RBRACE || k == TK_ARROW || k == TK_DOT ||
                 k == TK_LBRACK || k == TK_RBRACK || k == TK_GENERIC || k == TK_ASM) {
@@ -1615,7 +1692,29 @@ struct FuncCompilerT {
                     has_meta_kw = true;
                 } else if (k == TK_INC || k == TK_DEC || (k >= TK_ASSIGN && k <= TK_OR_ASSIGN) || k == TK_ASM) {
                     has_impure = true;
-                } else if (pd == 0 && (k == TK_ARROW || k == TK_DOT || k == TK_STR || k == TK_GENERIC)) {
+                } else if (pd == 0 && k == TK_STR) {
+                    uint32_t qs = p + 1u;
+                    while (qs < e && __ldg(cur.kinds + qs) == TK_STR) qs++;
+                    if (qs < e && __ldg(cur.kinds + qs) == TK_LBRACK) {
+                        uint32_t rb = (dm && __ldg(dm + qs) != UINT32_MAX && __ldg(dm + qs) < e)
+                                      ? __ldg(dm + qs) : UINT32_MAX;
+                        if (rb == UINT32_MAX) {
+                            int sbd = 1; uint32_t r = qs + 1u;
+                            while (r < e && sbd > 0) {
+                                uint8_t rk = __ldg(cur.kinds + r);
+                                if (rk == TK_LBRACK) sbd++; else if (rk == TK_RBRACK) sbd--;
+                                r++;
+                            }
+                            if (sbd == 0) rb = r - 1u;
+                        }
+                        if (rb != UINT32_MAX && rb < e) {
+                            has_meta_kw = true;
+                            p = rb;
+                            continue;
+                        }
+                    }
+                    has_impure = true;
+                } else if (pd == 0 && (k == TK_ARROW || k == TK_DOT || k == TK_GENERIC)) {
                     has_impure = true;
                 }
                 if (pd == 0 && bd == 0 && sd == 0) {
@@ -5734,6 +5833,7 @@ struct FuncCompilerT {
                                 }
                             }
                             uint32_t rhs_ir_s = a.pos;
+                            uint32_t rhs_rel_s = a.num_relocs;
                             if (!fast_imm && !fast_loc) {
                                 rhs = gen_assign(depth + 1);
                             }
@@ -5742,14 +5842,23 @@ struct FuncCompilerT {
                                 int64_t rcv = 0; bool have_rc = false;
                                 if (fast_imm) { rcv = r_iv; have_rc = true; }
                                 else if (!fast_loc && a.try_get_single_imm(rhs_ir_s, rcv)) { have_rc = true; }
-                                else if (!fast_loc && (re - rs <= 48u) && is_kernel_model() && is_range_const_bool(rs, re, rcv)) { have_rc = true; }
+                                else if (!fast_loc && (re - rs <= 512u && a.num_relocs == rhs_rel_s) &&
+                                         is_kernel_model() && is_range_const_bool(rs, re, rcv)) { have_rc = true; }
                                 if (have_rc) {
                                     bool is_b = (lt.kind == TY_BOOL);
                                     int64_t nv = is_b ? (rcv ? 1 : 0) : rcv;
+                                    if (!is_b) {
+                                        if (lt.kind == TY_I8) nv = (int8_t)nv;
+                                        else if (lt.kind == TY_U8) nv = (uint8_t)nv;
+                                        else if (lt.kind == TY_I16) nv = (int16_t)nv;
+                                        else if (lt.kind == TY_U16) nv = (uint16_t)nv;
+                                        else if (lt.kind == TY_I32) nv = (int32_t)nv;
+                                        else if (lt.kind == TY_U32) nv = (uint32_t)nv;
+                                    }
                                     int64_t ov = is_b ? (old_val ? 1 : 0) : old_val;
                                     if (branch_depth == 0 || (was_const && nv == ov)) {
                                         sc->locals[li].known_kind = 1;
-                                        sc->locals[li].enum_val   = (branch_depth == 0) ? rcv : old_val;
+                                        sc->locals[li].enum_val   = (branch_depth == 0) ? nv : old_val;
                                         register_const_local((uint32_t)li);
                                     }
                                 }
@@ -6682,6 +6791,8 @@ struct FuncCompilerT {
             // Quick check for simple VLA: `IDENT [ non_const_expr ]`
             bool is_vla = false;
             uint32_t decl_tid = base_tid;
+            DeclAttrInfo dattr = base_attr;
+            uint16_t dflags = flags, dalign = align_ov;
             if (cur.kind() == TK_IDENT && cur.kind(1) == TK_LBRACK && cur.kind(2) != TK_RBRACK) {
                 // Probe if bracket contains non-constant runtime expression (contains a local var)
                 uint32_t p = cur.pos + 2;
@@ -6738,10 +6849,10 @@ struct FuncCompilerT {
                 continue;
             }
 
-            decl_tid = parse_declarator(cur, *env, base_tid, name_tok, false, 0, &lt);
-            DeclAttrInfo dattr = base_attr;
-            uint16_t dflags = flags, dalign = align_ov;
-            skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+            decl_tid = parse_declarator(cur, *env, base_tid, name_tok, false, 0, &lt, &dflags, &dalign, &dattr);
+            uint16_t dalign_tmp = dalign;
+            skip_gnu_attrs(cur, *env, dflags, dalign_tmp, &dattr.asm_off, &dattr.asm_len, &dattr);
+            dalign = dalign_tmp;
 
             if (name_tok != UINT32_MAX) {
                 uint64_t nh = cur.ts->d_val[name_tok];
@@ -6779,7 +6890,7 @@ struct FuncCompilerT {
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
                     const TypeRec& vt = env->types[decl_tid];
-                    uint32_t al = (align_ov > vt.align) ? align_ov : (vt.align ? vt.align : 1);
+                    uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                     uint32_t sz = vt.size ? vt.size : 8;
                     if (has_init && vt.kind == TY_STRUCT) sz += struct_flex_extra_bytes(cur, *env, decl_tid);
 
@@ -6810,6 +6921,7 @@ struct FuncCompilerT {
                     sr.kind      = SYM_VAR;
                     sr.linkage   = LINK_STATIC;
                     sr.is_defined = 1;
+                    sr.is_referenced = (dflags & SF_USED) ? 16u : 0u;
 
                     if (has_init) {
                         uint32_t sec_off_t = tag_cur_off(dattr.sec_off);
@@ -7054,17 +7166,68 @@ struct FuncCompilerT {
             return w;
         };
 
-        // 1. Decode template string (also record token span so Pass 7 re-decodes after nested-asm operands!)
-        char* tpl = sc->asm_tpl;
+        // 1. Capture template token span `[tpl_tok_s, tpl_tok_e)` (arbitrary size, zero fixed-buffer truncation!)
+        struct AsmStrCursor {
+            uint32_t t, tok_e;
+            const uint8_t* kinds;
+            const uint32_t* offs;
+            const uint32_t* lens;
+            const uint16_t* flags;
+            const char* src;
+            const char* cur_s;
+            uint32_t ci, ce;
+
+            __device__ __forceinline__ void load_tok() {
+                while (t < tok_e) {
+                    if (__ldg(kinds + t) != TK_STR) { t = tok_e; cur_s = nullptr; ci = ce = 0; return; }
+                    cur_s = src + __ldg(offs + t);
+                    uint32_t l = __ldg(lens + t);
+                    uint32_t st = (__ldg(flags + t) & TF_WIDE) ? 2u : 1u;
+                    uint32_t en = (l > 0) ? (l - 1u) : 0u;
+                    if (st < en) { ci = st; ce = en; return; }
+                    t++;
+                }
+                cur_s = nullptr; ci = ce = 0;
+            }
+            __device__ __forceinline__ void init(const TokCursor& c, uint32_t ts_idx, uint32_t te_idx) {
+                t = ts_idx; tok_e = te_idx;
+                kinds = c.kinds; offs = c.offs; lens = c.lens; flags = c.ts->d_flags; src = c.src;
+                cur_s = nullptr; ci = ce = 0;
+                load_tok();
+            }
+            __device__ __forceinline__ bool next_ch(char& ch_out) {
+                while (t < tok_e) {
+                    if (ci < ce) {
+                        int ch = (cur_s[ci] == '\\')
+                            ? (ci++, decode_escape_char(cur_s, ci, ce))
+                            : (unsigned char)cur_s[ci++];
+                        ch_out = (char)ch;
+                        return true;
+                    }
+                    t++;
+                    load_tok();
+                }
+                return false;
+            }
+            __device__ __forceinline__ bool peek_ch(char& ch_out) const {
+                AsmStrCursor tmp = *this;
+                return tmp.next_ch(ch_out);
+            }
+        };
+
         uint32_t tpl_tok_s = cur.pos;
-        uint32_t tpl_len = decode_strs(tpl, 4095);
+        while (cur.pos < cur.end && cur.kind() == TK_STR) cur.pos++;
         uint32_t tpl_tok_e = cur.pos;
 
         // Fast path: empty barrier `asm volatile("" ::: "memory")` or `OPTIMIZER_HIDE_VAR`
         bool all_ws = true;
-        for (uint32_t i = 0; i < tpl_len; i++) {
-            char c = tpl[i];
-            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') { all_ws = false; break; }
+        {
+            AsmStrCursor wc;
+            wc.init(cur, tpl_tok_s, tpl_tok_e);
+            char ch = 0;
+            while (wc.next_ch(ch)) {
+                if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') { all_ws = false; break; }
+            }
         }
         if (all_ws && !is_goto) {
             // Handle tied input->output empty-template asm such as Linux `RELOC_HIDE` / `SHIFT_PERCPU_PTR`:
@@ -7587,155 +7750,173 @@ struct FuncCompilerT {
             }
         }
 
-        // 7. Re-decode template (Pass 4 nested `asm` operands may have reused sc->asm_tpl!) and instantiate -> env.asm_text!
-        cur.pos = tpl_tok_s;
-        cur.end = tpl_tok_e;
-        tpl_len = decode_strs(tpl, 4095);
+        // 7. Stream-expand template `[tpl_tok_s, tpl_tok_e)` with no 4KB/8KB truncation limit -> sc->asm_inst or directly into env.asm_text!
         for (int i = 0; i < n_ops; i++) {
             if ((ops[i].kind == 2 || ops[i].kind == 4) && ops[i].sym_id < env->num_syms) {
                 env->syms[ops[i].sym_id].is_referenced |= 2u;
             }
         }
-        char* inst = sc->asm_inst;
-        uint32_t ipos = 0;
-        const uint32_t icap = 8190;
-        auto putc_i = [&](char c) { if (ipos < icap) inst[ipos++] = c; };
-        auto puts_i = [&](const char* s, uint32_t l) { for (uint32_t k = 0; k < l && ipos < icap; k++) inst[ipos++] = s[k]; };
-        auto put_cstr = [&](const char* s) { while (*s && ipos < icap) inst[ipos++] = *s++; };
-        auto put_i64 = [&](int64_t v) {
-            if (v < 0) { putc_i('-'); v = -v; }
-            char tmp[24]; int k = 0;
-            uint64_t u = (uint64_t)v;
-            do { tmp[k++] = '0' + (char)(u % 10); u /= 10; } while (u);
-            while (k--) putc_i(tmp[k]);
-        };
-        auto put_reg = [&](uint8_t r, char mod, uint8_t sz, bool no_pct) {
-            static const char* R64[16] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
-            static const char* R32[16] = {"eax","ecx","edx","ebx","esp","ebp","esi","edi","r8d","r9d","r10d","r11d","r12d","r13d","r14d","r15d"};
-            static const char* R16[16] = {"ax","cx","dx","bx","sp","bp","si","di","r8w","r9w","r10w","r11w","r12w","r13w","r14w","r15w"};
-            static const char* R8L[16] = {"al","cl","dl","bl","spl","bpl","sil","dil","r8b","r9b","r10b","r11b","r12b","r13b","r14b","r15b"};
-            static const char* R8H[4]  = {"ah","ch","dh","bh"};
-            if (!no_pct) putc_i('%');
-            if (mod == 'h' && r < 4) put_cstr(R8H[r]);
-            else if (mod == 'b' || (mod == 0 && sz == 1)) put_cstr(R8L[r & 15]);
-            else if (mod == 'w' || (mod == 0 && sz == 2)) put_cstr(R16[r & 15]);
-            else if (mod == 'k' || (mod == 0 && sz == 4)) put_cstr(R32[r & 15]);
-            else put_cstr(R64[r & 15]);
-        };
-        auto put_sym_name = [&](uint32_t sid) {
-            const SymRec& s = env->syms[sid];
-            if (s.asm_name_len > 0) puts_i(tu_str_ptr(*env, cur.src, s.asm_name_off), s.asm_name_len);
-            else puts_i(tu_str_ptr(*env, cur.src, s.name_off), s.name_len);
-        };
+        const uint32_t uniq_id = func_sym_id * 1024u + (asm_seq++);
+        auto expand_asm_tokens = [&](auto emit_ch) {
+            auto putc_i = [&](char c) { emit_ch(c); };
+            auto puts_i = [&](const char* s, uint32_t l) { for (uint32_t k = 0; k < l; k++) emit_ch(s[k]); };
+            auto put_cstr = [&](const char* s) { while (*s) emit_ch(*s++); };
+            auto put_i64 = [&](int64_t v) {
+                if (v < 0) { putc_i('-'); v = -v; }
+                char tmp[24]; int k = 0;
+                uint64_t u = (uint64_t)v;
+                do { tmp[k++] = '0' + (char)(u % 10); u /= 10; } while (u);
+                while (k--) putc_i(tmp[k]);
+            };
+            auto put_reg = [&](uint8_t r, char mod, uint8_t sz, bool no_pct) {
+                static const char* R64[16] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
+                static const char* R32[16] = {"eax","ecx","edx","ebx","esp","ebp","esi","edi","r8d","r9d","r10d","r11d","r12d","r13d","r14d","r15d"};
+                static const char* R16[16] = {"ax","cx","dx","bx","sp","bp","si","di","r8w","r9w","r10w","r11w","r12w","r13w","r14w","r15w"};
+                static const char* R8L[16] = {"al","cl","dl","bl","spl","bpl","sil","dil","r8b","r9b","r10b","r11b","r12b","r13b","r14b","r15b"};
+                static const char* R8H[4]  = {"ah","ch","dh","bh"};
+                if (!no_pct) putc_i('%');
+                if (mod == 'h' && r < 4) put_cstr(R8H[r]);
+                else if (mod == 'b' || (mod == 0 && sz == 1)) put_cstr(R8L[r & 15]);
+                else if (mod == 'w' || (mod == 0 && sz == 2)) put_cstr(R16[r & 15]);
+                else if (mod == 'k' || (mod == 0 && sz == 4)) put_cstr(R32[r & 15]);
+                else put_cstr(R64[r & 15]);
+            };
+            auto put_sym_name = [&](uint32_t sid) {
+                const SymRec& s = env->syms[sid];
+                if (s.asm_name_len > 0) puts_i(tu_str_ptr(*env, cur.src, s.asm_name_off), s.asm_name_len);
+                else puts_i(tu_str_ptr(*env, cur.src, s.name_off), s.name_len);
+            };
 
-        uint32_t uniq_id = func_sym_id * 1024u + (asm_seq++);
-        uint32_t ti = 0;
-        bool in_dialect = false;
-        while (ti < tpl_len) {
-            char c = tpl[ti++];
-            if (c == '{') {
-                // Only enter AT&T/Intel dialect mode `{att|intel}` if matching `|` precedes `}`!
-                bool has_bar = false;
-                for (uint32_t k = ti; k < tpl_len && tpl[k] != '}' && tpl[k] != '\n'; k++) {
-                    if (tpl[k] == '|') { has_bar = true; break; }
-                }
-                if (has_bar) { in_dialect = true; continue; }
-                putc_i(c); continue;
-            }
-            if (c == '|' && in_dialect) {
-                while (ti < tpl_len && tpl[ti] != '}') ti++;
-                if (ti < tpl_len) ti++;
-                in_dialect = false;
-                continue;
-            }
-            if (c == '}' && in_dialect) { in_dialect = false; continue; }
-            if (c != '%') { putc_i(c); continue; }
-            if (ti >= tpl_len) { putc_i('%'); break; }
-            char nc = tpl[ti];
-            if (nc == '%') { putc_i('%'); ti++; continue; }
-            if (nc == '=') { put_i64((int64_t)uniq_id); ti++; continue; }
-            if (nc == '{' || nc == '}' || nc == '|') { putc_i(nc); ti++; continue; }
-
-            char mod = 0;
-            if (nc == 'b' || nc == 'h' || nc == 'w' || nc == 'k' || nc == 'q' ||
-                nc == 'c' || nc == 'n' || nc == 'P' || nc == 'a' || nc == 'l' ||
-                nc == 'z' || nc == 'V' || nc == 'p') {
-                mod = nc; ti++;
-            }
-            int op_idx = -1;
-            if (ti < tpl_len && tpl[ti] == '[') {
-                ti++;
-                uint32_t ns = ti;
-                while (ti < tpl_len && tpl[ti] != ']') ti++;
-                uint32_t nl = ti - ns;
-                if (ti < tpl_len) ti++;
-                uint64_t nh = fnv1a_hash(tpl + ns, nl);
-                for (int k = 0; k < n_ops; k++) {
-                    if (ops[k].name_len == nl && ops[k].name_hash == nh &&
-                        dev_streq(cur.src + ops[k].name_off, ops[k].name_len, tpl + ns, nl)) {
-                        op_idx = k; break;
+            AsmStrCursor r;
+            r.init(cur, tpl_tok_s, tpl_tok_e);
+            bool in_dialect = false;
+            char c = 0;
+            while (r.next_ch(c)) {
+                if (c == '{') {
+                    // Only enter AT&T/Intel dialect mode `{att|intel}` if matching `|` precedes `}`!
+                    bool has_bar = false;
+                    AsmStrCursor snap = r;
+                    char sc_ch = 0;
+                    while (snap.next_ch(sc_ch) && sc_ch != '}' && sc_ch != '\n') {
+                        if (sc_ch == '|') { has_bar = true; break; }
                     }
+                    if (has_bar) { in_dialect = true; continue; }
+                    putc_i(c); continue;
                 }
-            } else if (ti < tpl_len && tpl[ti] >= '0' && tpl[ti] <= '9') {
-                int idx = tpl[ti++] - '0';
-                if (ti < tpl_len && tpl[ti] >= '0' && tpl[ti] <= '9' && (idx * 10 + (tpl[ti] - '0')) < n_ops) {
-                    idx = idx * 10 + (tpl[ti++] - '0');
+                if (c == '|' && in_dialect) {
+                    char dc = 0;
+                    while (r.next_ch(dc) && dc != '}') {}
+                    in_dialect = false;
+                    continue;
                 }
-                if (idx < n_ops) op_idx = idx;
-            }
+                if (c == '}' && in_dialect) { in_dialect = false; continue; }
+                if (c != '%') { putc_i(c); continue; }
+                char nc = 0;
+                if (!r.next_ch(nc)) { putc_i('%'); break; }
+                if (nc == '%') { putc_i('%'); continue; }
+                if (nc == '=') { put_i64((int64_t)uniq_id); continue; }
+                if (nc == '{' || nc == '}' || nc == '|') { putc_i(nc); continue; }
 
-            if (op_idx < 0) {
-                putc_i('%'); if (mod) putc_i(mod);
-                continue;
-            }
+                char mod = 0;
+                char nc2 = nc;
+                bool has_nc2 = true;
+                if (nc == 'b' || nc == 'h' || nc == 'w' || nc == 'k' || nc == 'q' ||
+                    nc == 'c' || nc == 'n' || nc == 'P' || nc == 'a' || nc == 'l' ||
+                    nc == 'z' || nc == 'V' || nc == 'p') {
+                    mod = nc;
+                    has_nc2 = r.peek_ch(nc2);
+                }
 
-            const AsmOp& op = ops[op_idx];
-            if (mod == 'z') {
-                putc_i(op.size_bytes == 1 ? 'b' : (op.size_bytes == 2 ? 'w' : (op.size_bytes == 4 ? 'l' : 'q')));
-                continue;
-            }
-            if (op.kind == 6 || mod == 'l') {
-                // C goto label: .Lclbl_<func_sym_id>[_i<inline_or_local_id>]_<name>
-                uint32_t lid = resolve_label_id(op.name_hash, cur.src + op.lbl_off, op.lbl_len);
-                put_cstr(".Lclbl_"); put_i64((int64_t)func_sym_id);
-                if (lid > 0) { put_cstr("_i"); put_i64((int64_t)lid); }
-                putc_i('_');
-                puts_i(cur.src + op.lbl_off, op.lbl_len);
-            } else if (op.kind == 0) {
-                put_reg(op.reg, (mod == 'V') ? 'q' : mod, op.size_bytes, mod == 'V');
-            } else if (op.kind == 1) {
-                if (mod == 'a' || mod == 'P' || mod == 'c') {
-                    put_reg(op.reg, 'q', 8, false);
-                } else {
-                    if (op.addr_space == 1) put_cstr("%gs:");
-                    else if (op.addr_space == 2) put_cstr("%fs:");
-                    putc_i('('); put_reg(op.reg, 'q', 8, false); putc_i(')');
+                int op_idx = -1;
+                if (has_nc2 && nc2 == '[') {
+                    if (mod) r.next_ch(nc2);
+                    char nbuf[128];
+                    uint32_t nl = 0;
+                    char bch = 0;
+                    while (r.next_ch(bch) && bch != ']') {
+                        if (nl < sizeof(nbuf)) nbuf[nl++] = bch;
+                    }
+                    uint64_t nh = fnv1a_hash(nbuf, nl);
+                    for (int k = 0; k < n_ops; k++) {
+                        if (ops[k].name_len == nl && ops[k].name_hash == nh &&
+                            dev_streq(cur.src + ops[k].name_off, ops[k].name_len, nbuf, nl)) {
+                            op_idx = k; break;
+                        }
+                    }
+                } else if (has_nc2 && nc2 >= '0' && nc2 <= '9') {
+                    if (mod) r.next_ch(nc2);
+                    int idx = nc2 - '0';
+                    char d2 = 0;
+                    if (r.peek_ch(d2) && d2 >= '0' && d2 <= '9' && (idx * 10 + (d2 - '0')) < n_ops) {
+                        r.next_ch(d2);
+                        idx = idx * 10 + (d2 - '0');
+                    }
+                    if (idx < n_ops) op_idx = idx;
                 }
-            } else if (op.kind == 2) {
-                if (mod != 'c' && mod != 'P' && mod != 'a') {
-                    if (op.addr_space == 1) put_cstr("%gs:");
-                    else if (op.addr_space == 2) put_cstr("%fs:");
+
+                if (op_idx < 0) {
+                    putc_i('%'); putc_i(nc);
+                    continue;
                 }
-                put_sym_name(op.sym_id);
-                if (op.imm_val > 0) { putc_i('+'); put_i64(op.imm_val); }
-                else if (op.imm_val < 0) { put_i64(op.imm_val); }
-                if (mod != 'c' && mod != 'P' && mod != 'a') put_cstr("(%rip)");
-            } else if (op.kind == 3) {
-                int64_t v = (mod == 'n') ? -op.imm_val : op.imm_val;
-                if (mod != 'c' && mod != 'n' && mod != 'P' && mod != 'a') putc_i('$');
-                put_i64(v);
-            } else if (op.kind == 4) {
-                if (mod != 'c' && mod != 'P' && mod != 'a') putc_i('$');
-                put_sym_name(op.sym_id);
-                if (op.imm_val > 0) { putc_i('+'); put_i64(op.imm_val); }
-                else if (op.imm_val < 0) { put_i64(op.imm_val); }
-            } else if (op.kind == 7) {
-                if (mod != 'c' && mod != 'P' && mod != 'a') putc_i('$');
-                put_cstr("__gpucc_rodata");
-                if (op.imm_val > 0) { putc_i('+'); put_i64(op.imm_val); }
+
+                const AsmOp& op = ops[op_idx];
+                if (mod == 'z') {
+                    putc_i(op.size_bytes == 1 ? 'b' : (op.size_bytes == 2 ? 'w' : (op.size_bytes == 4 ? 'l' : 'q')));
+                    continue;
+                }
+                if (op.kind == 6 || mod == 'l') {
+                    // C goto label: .Lclbl_<func_sym_id>[_i<inline_or_local_id>]_<name>
+                    uint32_t lid = resolve_label_id(op.name_hash, cur.src + op.lbl_off, op.lbl_len);
+                    put_cstr(".Lclbl_"); put_i64((int64_t)func_sym_id);
+                    if (lid > 0) { put_cstr("_i"); put_i64((int64_t)lid); }
+                    putc_i('_');
+                    puts_i(cur.src + op.lbl_off, op.lbl_len);
+                } else if (op.kind == 0) {
+                    put_reg(op.reg, (mod == 'V') ? 'q' : mod, op.size_bytes, mod == 'V');
+                } else if (op.kind == 1) {
+                    if (mod == 'a' || mod == 'P' || mod == 'c') {
+                        put_reg(op.reg, 'q', 8, false);
+                    } else {
+                        if (op.addr_space == 1) put_cstr("%gs:");
+                        else if (op.addr_space == 2) put_cstr("%fs:");
+                        putc_i('('); put_reg(op.reg, 'q', 8, false); putc_i(')');
+                    }
+                } else if (op.kind == 2) {
+                    if (mod != 'c' && mod != 'P' && mod != 'a') {
+                        if (op.addr_space == 1) put_cstr("%gs:");
+                        else if (op.addr_space == 2) put_cstr("%fs:");
+                    }
+                    put_sym_name(op.sym_id);
+                    if (op.imm_val > 0) { putc_i('+'); put_i64(op.imm_val); }
+                    else if (op.imm_val < 0) { put_i64(op.imm_val); }
+                    if (mod != 'c' && mod != 'P' && mod != 'a') put_cstr("(%rip)");
+                } else if (op.kind == 3) {
+                    int64_t v = (mod == 'n') ? -op.imm_val : op.imm_val;
+                    if (mod != 'c' && mod != 'n' && mod != 'P' && mod != 'a') putc_i('$');
+                    put_i64(v);
+                } else if (op.kind == 4) {
+                    if (mod != 'c' && mod != 'P' && mod != 'a') putc_i('$');
+                    put_sym_name(op.sym_id);
+                    if (op.imm_val > 0) { putc_i('+'); put_i64(op.imm_val); }
+                    else if (op.imm_val < 0) { put_i64(op.imm_val); }
+                } else if (op.kind == 7) {
+                    if (mod != 'c' && mod != 'P' && mod != 'a') putc_i('$');
+                    put_cstr("__gpucc_rodata");
+                    if (op.imm_val > 0) { putc_i('+'); put_i64(op.imm_val); }
+                }
             }
-        }
-        putc_i('\n');
+            putc_i('\n');
+        };
+
+        char* inst = sc->asm_inst;
+        uint32_t total_len = 0;
+        const uint32_t icap = 8190;
+        expand_asm_tokens([&](char c) {
+            if (total_len < icap) inst[total_len] = c;
+            total_len++;
+        });
+        const uint32_t ipos = (total_len <= icap) ? total_len : icap;
+        if (ipos <= icap) inst[ipos] = '\0';
 
         // Tier-1 On-GPU Inline-ASM Encoder: encodes common 1-instruction kernel inline asm
         // directly into IR_RAW_BYTES with ZERO GAS! Complex/directive/label asm falls through cleanly to Mini-GAS!
@@ -8031,14 +8212,22 @@ struct FuncCompilerT {
         };
 
         uint8_t raw_b[16]; uint8_t raw_len = 0;
-        if (!is_goto && try_encode_simple_asm(inst, ipos, raw_b, raw_len)) {
+        if (total_len <= icap && !is_goto && try_encode_simple_asm(inst, total_len, raw_b, raw_len)) {
             if (raw_len > 0) a.raw_bytes(raw_b, raw_len);
-        } else {
-            uint32_t aoff = tu_alloc_asm_text(*env, ipos + 1);
+        } else if (total_len <= icap) {
+            uint32_t aoff = tu_alloc_asm_text(*env, total_len + 1);
             if (aoff != UINT32_MAX) {
-                for (uint32_t k = 0; k < ipos; k++) env->asm_text[aoff + k] = inst[k];
-                env->asm_text[aoff + ipos] = '\0';
-                a.inline_asm(aoff, ipos);
+                for (uint32_t k = 0; k < total_len; k++) env->asm_text[aoff + k] = inst[k];
+                env->asm_text[aoff + total_len] = '\0';
+                a.inline_asm(aoff, total_len);
+            }
+        } else {
+            uint32_t aoff = tu_alloc_asm_text(*env, total_len + 1);
+            if (aoff != UINT32_MAX) {
+                uint32_t w = 0;
+                expand_asm_tokens([&](char c) { env->asm_text[aoff + w++] = c; });
+                env->asm_text[aoff + w] = '\0';
+                a.inline_asm(aoff, w);
             }
         }
 
@@ -8138,7 +8327,7 @@ struct FuncCompilerT {
                 }
                 if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_CONSTANT_P ||
                     k == TK_BUILTIN_CHOOSE_EXPR || k == TK_GENERIC || k == TK_BUILTIN_OFFSETOF ||
-                    k == TK_BUILTIN_STRCMP) {
+                    k == TK_BUILTIN_STRCMP || k == TK_STR) {
                     return true;
                 }
                 if (k == TK_INT || k == TK_CHAR) {
@@ -8585,6 +8774,70 @@ struct FuncCompilerT {
 #endif
             uint32_t jmp_base = sc->if_jmp_sp;
             int n_end_jmps = 0;
+            bool if_mrg_active = false;
+            bool if_mrg_has_mrg = false;
+            bool if_mrg_poison = false;
+            bool if_mrg_final_recorded = false;
+            uint32_t if_mrg_n = 0u, if_mrg_lbl0 = 0u, if_mrg_goto0 = 0u;
+            uint32_t if_mrg_tok_start = cur.pos;
+            auto record_arm = [&](bool arm_terminated) {
+                if (!if_mrg_active) return;
+                if (num_labels != if_mrg_lbl0 || num_gotos != if_mrg_goto0) {
+                    if_mrg_poison = true;
+                    return;
+                }
+                if (arm_terminated) return;
+                if (!if_mrg_has_mrg) {
+                    for (uint32_t i = 0; i < if_mrg_n; i++) {
+                        sc->if_mrg_kk[i] = (sc->locals[i].known_kind == 1u) ? 1u : 0u;
+                        sc->if_mrg_val[i] = sc->locals[i].enum_val;
+                    }
+                    if_mrg_has_mrg = true;
+                } else {
+                    for (uint32_t i = 0; i < if_mrg_n; i++) {
+                        if (sc->if_mrg_kk[i] == 1u &&
+                            !(sc->locals[i].known_kind == 1u && sc->if_mrg_val[i] == sc->locals[i].enum_val)) {
+                            sc->if_mrg_kk[i] = 0u;
+                        }
+                    }
+                }
+            };
+            auto restore_pre = [&]() {
+                if (!if_mrg_active) return;
+                num_const_locals = 0u;
+                has_any_const_local = false;
+                const_local_bloom = 0ULL;
+                for (uint32_t i = 0; i < if_mrg_n; i++) {
+                    if (sc->locals[i].known_kind <= 1u && sc->if_pre_kk[i] <= 1u) {
+                        sc->locals[i].known_kind = sc->if_pre_kk[i];
+                        sc->locals[i].enum_val = sc->if_pre_val[i];
+                    }
+                    if (sc->locals[i].known_kind == 1u) register_const_local(i);
+                }
+                for (uint32_t i = if_mrg_n; i < num_locals; i++) {
+                    if (sc->locals[i].known_kind == 1u) register_const_local(i);
+                }
+                const_memo_epoch++;
+                const_local_gen++;
+            };
+            auto maybe_begin_if_merge = [&]() {
+                bool not_par_chunk = true;
+#ifdef GPUCC_ARCH_D_ONLY
+                not_par_chunk = !par_in_chunk;
+#endif
+                if (!if_mrg_active && is_kernel_model() && branch_depth == 0 &&
+                    not_par_chunk && !in_if_merge && num_locals <= 64u) {
+                    if_mrg_active = true;
+                    if_mrg_n = num_locals;
+                    if_mrg_lbl0 = num_labels;
+                    if_mrg_goto0 = num_gotos;
+                    for (uint32_t i = 0; i < if_mrg_n; i++) {
+                        sc->if_pre_kk[i] = (sc->locals[i].known_kind <= 1u) ? sc->locals[i].known_kind : 2u;
+                        sc->if_pre_val[i] = sc->locals[i].enum_val;
+                    }
+                    in_if_merge = true;
+                }
+            };
             while (cur.pos < cur.end) {
                 cur.pos++; // consume 'if'
                 if (cur.kind() == TK_LPAREN) {
@@ -8625,7 +8878,12 @@ struct FuncCompilerT {
                                 cur.pos = after_cond;
                             }
                             if (cval != 0) {
+                                if (if_mrg_active) stmt_terminated = false;
                                 gen_stmt(depth + 1);
+                                if (if_mrg_active) {
+                                    record_arm(stmt_terminated);
+                                    if_mrg_final_recorded = true;
+                                }
                                 if (cur.match(TK_ELSE)) skip_dead_stmt(0);
 #ifdef GPUCC_ARCH_D_ONLY
                                 if (is_par_if && par_ifchain_has_more) {
@@ -8638,7 +8896,12 @@ struct FuncCompilerT {
                                 skip_dead_stmt(0);
                                 if (cur.match(TK_ELSE)) {
                                     if (cur.kind() == TK_IF) continue;
+                                    if (if_mrg_active) stmt_terminated = false;
                                     gen_stmt(depth + 1);
+                                    if (if_mrg_active) {
+                                        record_arm(stmt_terminated);
+                                        if_mrg_final_recorded = true;
+                                    }
                                 } else {
                                     stmt_terminated = false;
                                 }
@@ -8712,7 +8975,12 @@ struct FuncCompilerT {
                             a.num_relocs = cond_rel_s;
                             a.overflow = cond_ovf_s;
                             if (icval != 0) {
+                                if (if_mrg_active) stmt_terminated = false;
                                 gen_stmt(depth + 1);
+                                if (if_mrg_active) {
+                                    record_arm(stmt_terminated);
+                                    if_mrg_final_recorded = true;
+                                }
                                 if (cur.match(TK_ELSE)) skip_dead_stmt(0);
 #ifdef GPUCC_ARCH_D_ONLY
                                 if (is_par_if && par_ifchain_has_more) {
@@ -8725,7 +8993,12 @@ struct FuncCompilerT {
                                 skip_dead_stmt(0);
                                 if (cur.match(TK_ELSE)) {
                                     if (cur.kind() == TK_IF) continue;
+                                    if (if_mrg_active) stmt_terminated = false;
                                     gen_stmt(depth + 1);
+                                    if (if_mrg_active) {
+                                        record_arm(stmt_terminated);
+                                        if_mrg_final_recorded = true;
+                                    }
                                 } else {
                                     stmt_terminated = false;
                                 }
@@ -8735,7 +9008,9 @@ struct FuncCompilerT {
                     }
                     j_else = emit_branch_cond(ty_decay(*env, cv.type_id), true);
                 }
-                branch_depth++;
+                maybe_begin_if_merge();
+                if (!if_mrg_active) branch_depth++;
+                else stmt_terminated = false;
                 gen_stmt(depth + 1);
                 if (cur.match(TK_ELSE)) {
                     uint32_t j_end = a.jmp_rel32();
@@ -8755,11 +9030,26 @@ struct FuncCompilerT {
                         || (is_par_if && par_ifchain_has_more)
 #endif
                     )) {
-                        branch_depth--;
+                        if (if_mrg_active) {
+                            record_arm(stmt_terminated);
+                            restore_pre();
+                        } else {
+                            branch_depth--;
+                        }
                         continue; // iterate instead of recursing!
                     }
+                    if (if_mrg_active) {
+                        record_arm(stmt_terminated);
+                        restore_pre();
+                        stmt_terminated = false;
+                    }
                     gen_stmt(depth + 1);
-                    branch_depth--;
+                    if (if_mrg_active) {
+                        record_arm(stmt_terminated);
+                        if_mrg_final_recorded = true;
+                    } else {
+                        branch_depth--;
+                    }
                     stmt_terminated = false;
                     break;
                 } else {
@@ -8770,11 +9060,68 @@ struct FuncCompilerT {
                         else par_chunk_abort = true;
                     }
 #endif
-                    branch_depth--;
+                    if (if_mrg_active) {
+                        record_arm(stmt_terminated);
+                        restore_pre();
+                        record_arm(false);
+                        if_mrg_final_recorded = true;
+                    } else {
+                        branch_depth--;
+                    }
                     a.patch_branch(j_else, a.pos);
                     stmt_terminated = false;
                     break;
                 }
+            }
+            if (if_mrg_active) {
+                if (!if_mrg_final_recorded) record_arm(stmt_terminated);
+                uint64_t poison_touched = 0ULL;
+                bool can_keep_untouched = false;
+                if (if_mrg_poison && num_labels == if_mrg_lbl0) {
+                    can_keep_untouched = true;
+                    uint32_t scan_s = if_mrg_tok_start;
+                    uint32_t scan_e = cur.pos;
+                    if (scan_e > scan_s) {
+                        uint64_t pre_bloom = 0ULL;
+                        for (uint32_t i = 0; i < if_mrg_n; i++) {
+                            if (sc->if_pre_kk[i] == 1u) pre_bloom |= (1ULL << (sc->locals[i].name_hash & 63u));
+                        }
+                        if (pre_bloom != 0ULL) {
+                            for (uint32_t p = scan_s; p < scan_e; p++) {
+                                if (__ldg(cur.kinds + p) == TK_IDENT && is_token_lval_mut(p, scan_s, scan_e)) {
+                                    uint64_t vh = __ldg(cur.vals + p);
+                                    if ((pre_bloom >> (vh & 63u)) & 1ULL) {
+                                        int32_t li = find_local(vh, cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p));
+                                        if (li >= 0 && (uint32_t)li < if_mrg_n) poison_touched |= (1ULL << (uint32_t)li);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                num_const_locals = 0u;
+                has_any_const_local = false;
+                const_local_bloom = 0ULL;
+                for (uint32_t i = 0; i < if_mrg_n; i++) {
+                    if (sc->locals[i].known_kind <= 1u && sc->if_pre_kk[i] <= 1u) {
+                        if (!if_mrg_poison && if_mrg_has_mrg && sc->if_mrg_kk[i] == 1u) {
+                            sc->locals[i].known_kind = 1u;
+                            sc->locals[i].enum_val = sc->if_mrg_val[i];
+                        } else if (can_keep_untouched && sc->if_pre_kk[i] == 1u && !(poison_touched & (1ULL << i))) {
+                            sc->locals[i].known_kind = 1u;
+                            sc->locals[i].enum_val = sc->if_pre_val[i];
+                        } else if (sc->locals[i].known_kind == 1u) {
+                            sc->locals[i].known_kind = 0u;
+                        }
+                    }
+                    if (sc->locals[i].known_kind == 1u) register_const_local(i);
+                }
+                for (uint32_t i = if_mrg_n; i < num_locals; i++) {
+                    if (sc->locals[i].known_kind == 1u) register_const_local(i);
+                }
+                const_memo_epoch++;
+                const_local_gen++;
+                in_if_merge = false;
             }
             for (int i = 0; i < n_end_jmps; i++) a.patch_branch(sc->if_end_jmps[jmp_base + (uint32_t)i], a.pos);
             sc->if_jmp_sp = jmp_base;
@@ -8846,6 +9193,47 @@ struct FuncCompilerT {
                 if (is_local_or_global_type_start()) gen_local_decl(depth + 1);
                 else { gen_expr(depth + 1); cur.match(TK_SEMI); }
             } else cur.pos++;
+            {
+                uint32_t cond_s = cur.pos;
+                uint32_t cond_e = cond_s;
+                int fpd = 0, fbd = 0, fsd = 0;
+                while (cond_e < cur.end) {
+                    uint8_t fk = __ldg(cur.kinds + cond_e);
+                    if (fk == TK_LPAREN) fpd++;
+                    else if (fk == TK_RPAREN) { if (fpd == 0) break; fpd--; }
+                    else if (fk == TK_LBRACE) fbd++;
+                    else if (fk == TK_RBRACE) { if (fbd > 0) fbd--; }
+                    else if (fk == TK_LBRACK) fsd++;
+                    else if (fk == TK_RBRACK) { if (fsd > 0) fsd--; }
+                    else if (fk == TK_SEMI && fpd == 0 && fbd == 0 && fsd == 0) break;
+                    cond_e++;
+                }
+                int64_t fcval = 0;
+                bool fc_has_se = false;
+                if (cond_s < cond_e && if_cond_maybe_const(cond_s, cond_e) &&
+                    is_range_const_bool(cond_s, cond_e, fcval, 0, &fc_has_se) &&
+                    fcval == 0 && !fc_has_se) {
+                    cur.pos = cond_e;
+                    cur.match(TK_SEMI);
+                    int inc_pd = 0;
+                    while (cur.pos < cur.end) {
+                        uint8_t tk = cur.kind();
+                        if (tk == TK_LPAREN) inc_pd++;
+                        else if (tk == TK_RPAREN) { if (inc_pd == 0) break; inc_pd--; }
+                        cur.pos++;
+                    }
+                    cur.match(TK_RPAREN);
+                    uint32_t body_s = cur.pos;
+                    skip_dead_stmt(0);
+                    uint32_t body_e = cur.pos;
+                    if (!range_has_label(body_s, body_e)) {
+                        pop_scope(true);
+                        stmt_terminated = false;
+                        return;
+                    }
+                }
+                cur.pos = cond_s;
+            }
             invalidate_mutated_locals(cur.pos, cur.end);
 
             uint32_t cond_pos = a.pos;
@@ -9149,6 +9537,7 @@ struct FuncCompilerT {
         const_local_gen = 1;
         last_inval_gen = 0;
         last_inval_end = 0;
+        last_inval_ts = nullptr;
         err_code = 0;
         has_label_addr = false;
         sw_has_excl = false;
@@ -9158,6 +9547,7 @@ struct FuncCompilerT {
         neq_field_hash = 0ULL;
         neq_const_val = 0LL;
         sw_excl_val = 0LL;
+        in_if_merge = false;
         if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
         if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
         if (!field_cache_ptr) { field_cache_ptr = sc->field_cache; field_cache_mask = 63u; }
@@ -9427,6 +9817,7 @@ struct FuncCompilerT {
         const_local_gen       = 1;
         last_inval_gen        = 0;
         last_inval_end        = 0;
+        last_inval_ts         = nullptr;
         const_memo_epoch      = ++sc->memo_epoch;
         if (const_memo_epoch == 0u) {
             for (int m = 0; m < 256; m++) sc->const_memo[m].epoch = 0;
@@ -9450,6 +9841,7 @@ struct FuncCompilerT {
         neq_field_hash        = 0ULL;
         neq_const_val         = 0LL;
         sw_excl_val           = 0LL;
+        in_if_merge           = false;
         par_desc              = nullptr;
         par_chunk_res         = &res;
         par_root_scope_depth  = scope_depth;
@@ -9560,6 +9952,26 @@ struct FuncCompilerT {
         sc->memo_epoch = const_memo_epoch;
         // Restore local_hash[] to all -1 so subsequent compile_function() calls on this worker see a clean table!
         for (uint32_t b = 0; b < 256u; b++) local_hash_ptr[b] = -1;
+        if (num_addr_labels > FC_MAX_LABELS) {
+            par_chunk_abort = true;
+        }
+        for (uint32_t al = 0; al < num_addr_labels && !par_chunk_abort; al++) {
+            const AddrLabelRec& ar = sc->addr_labels[al];
+            bool found_al = false;
+            uint32_t nl = (num_labels < FC_MAX_LABELS) ? num_labels : FC_MAX_LABELS;
+            for (uint32_t l = 0; l < nl; l++) {
+                const LabelRec& lr = sc->labels[l];
+                if (lr.inline_id == ar.inline_id && lr.hash == ar.hash && lr.len == ar.len &&
+                    dev_streq(tu_str_ptr(*env, cur.ts->d_src, lr.off), lr.len,
+                              tu_str_ptr(*env, cur.ts->d_src, ar.off), ar.len)) {
+                    a.mark_clabel_addr_taken(lr.code_pos);
+                    found_al = true;
+                    break;
+                }
+            }
+            if (!found_al) par_chunk_abort = true;
+        }
+
         if (par_chunk_abort || has_any_cleanup || a.overflow || err_code != 0 ||
             nc > 256u || num_breaks > 256u || num_conts > 128u || num_rets > 128u || num_labels > 128u) {
             res.abort_flag = 1u;

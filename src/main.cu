@@ -213,7 +213,16 @@ struct DaemonState {
 
     void init_once() {
         cudaFree(0);
-        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+        size_t stk_sz = 131072; // AMDGPU uses_dynamic_stack has larger VGPR spill frames than PTX
+#else
+        size_t stk_sz = 49152;
+#endif
+        if (const char* env_stk = getenv("GPUCC_STACK_SIZE")) {
+            size_t v = strtoull(env_stk, nullptr, 10);
+            if (v >= 16384 && v <= 196608) stk_sz = v;
+        }
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, stk_sz));
         (void)gpu_dev_info();
         bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
         h_pinned_cap = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
@@ -378,7 +387,16 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     if (!daemon) {
         cuda_init_thr = std::thread([]() {
             cudaFree(0);
-            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+            size_t stk_sz = 131072;
+#else
+            size_t stk_sz = 49152;
+#endif
+            if (const char* env_stk = getenv("GPUCC_STACK_SIZE")) {
+                size_t v = strtoull(env_stk, nullptr, 10);
+                if (v >= 16384 && v <= 196608) stk_sz = v;
+            }
+            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, stk_sz));
             (void)gpu_dev_info();
         });
     }

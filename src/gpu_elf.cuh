@@ -264,6 +264,7 @@ static __global__ void k_elf_layout_tus(
     uint32_t num_tus,
     TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_jobs,
+    const RelocRec* __restrict__ d_reloc_arena,
     uint32_t num_jobs,
     const char* __restrict__ d_src,
     ElfOutputDesc* __restrict__ d_out,
@@ -490,9 +491,32 @@ static __global__ void k_elf_layout_tus(
         env.custom_secs[c].is_exec   = s_csec_exec[c];
     }
 
-    // 4 & 5 FUSED: Parallel alias resolution + ELF symbol & strtab counting in ONE pass!
+    // 4. Mark symbols actually referenced by live code/data relocations so unreferenced header `extern`s stay out of .symtab!
     uint32_t nsyms = env.num_syms;
-    uint32_t my_loc = 0u, my_glb = 0u, my_str = 0u;
+    if (d_reloc_arena) {
+        for (uint32_t j = 0u; j < fc; j++) {
+            const FuncJob& fj = d_jobs[fs_base + j];
+            if (fj.func_flags & (16u | 64u)) continue;
+            uint32_t rcnt = fj.reloc_count;
+            if (rcnt == 0u) continue;
+            uint32_t roff = fj.reloc_off;
+            for (uint32_t k = tid; k < rcnt; k += 256u) {
+                const RelocRec& rr = d_reloc_arena[roff + k];
+                if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
+                    atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 32u);
+                }
+            }
+        }
+    }
+    for (uint32_t r = tid; r < ndr; r += 256u) {
+        const RelocRec& rr = env.data_relocs[r];
+        if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
+            atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 32u);
+        }
+    }
+    __syncthreads();
+
+    // 5. Parallel alias resolution (Pass 1 + optional chained alias Pass 2), then exact ELF symbol & strtab counting!
     uint32_t my_alias = 0u;
     for (uint32_t i = tid; i < nsyms; i += 256u) {
         SymRec& s = env.syms[i];
@@ -523,28 +547,8 @@ static __global__ void k_elf_layout_tus(
                 s.section    = SEC_UNDEF;
             }
         }
-        uint8_t kind = __ldg(&s.kind);
-        uint8_t link = __ldg(&s.linkage);
-        if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) continue;
-        if (link == LINK_STATIC) my_loc++; else my_glb++;
-        uint32_t alen = __ldg(&s.asm_name_len);
-        uint32_t nlen = (alen > 0u) ? alen : __ldg(&s.name_len);
-        my_str += nlen + 1u;
     }
-
     if (my_alias) atomicOr(&s_any_alias, 1u);
-    uint32_t w_loc = elf_warp_reduce_sum(my_loc);
-    uint32_t w_glb = elf_warp_reduce_sum(my_glb);
-    uint32_t w_str = elf_warp_reduce_sum(my_str);
-
-    __shared__ uint32_t s_tot_loc, s_tot_glb, s_tot_str;
-    if (tid == 0u) { s_tot_loc = 0u; s_tot_glb = 0u; s_tot_str = 0u; }
-    __syncthreads();
-    if ((tid & 31u) == 0u) {
-        if (w_loc) atomicAdd(&s_tot_loc, w_loc);
-        if (w_glb) atomicAdd(&s_tot_glb, w_glb);
-        if (w_str) atomicAdd(&s_tot_str, w_str);
-    }
     __syncthreads();
 
     // Rare 2nd pass for chained aliases (A -> B -> target) ONLY if any alias existed
@@ -562,7 +566,35 @@ static __global__ void k_elf_layout_tus(
                 s.is_defined = 1;
             }
         }
+        __syncthreads();
     }
+
+    uint32_t my_loc = 0u, my_glb = 0u, my_str = 0u;
+    for (uint32_t i = tid; i < nsyms; i += 256u) {
+        const SymRec& s = env.syms[i];
+        uint8_t kind = __ldg(&s.kind);
+        uint8_t link = __ldg(&s.linkage);
+        if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) continue;
+        if (__ldg(&s.is_defined) == 0u && (__ldg(&s.is_referenced) & 32u) == 0u) continue;
+        if (link == LINK_STATIC) my_loc++; else my_glb++;
+        uint32_t alen = __ldg(&s.asm_name_len);
+        uint32_t nlen = (alen > 0u) ? alen : __ldg(&s.name_len);
+        my_str += nlen + 1u;
+    }
+
+    uint32_t w_loc = elf_warp_reduce_sum(my_loc);
+    uint32_t w_glb = elf_warp_reduce_sum(my_glb);
+    uint32_t w_str = elf_warp_reduce_sum(my_str);
+
+    __shared__ uint32_t s_tot_loc, s_tot_glb, s_tot_str;
+    if (tid == 0u) { s_tot_loc = 0u; s_tot_glb = 0u; s_tot_str = 0u; }
+    __syncthreads();
+    if ((tid & 31u) == 0u) {
+        if (w_loc) atomicAdd(&s_tot_loc, w_loc);
+        if (w_glb) atomicAdd(&s_tot_glb, w_glb);
+        if (w_str) atomicAdd(&s_tot_str, w_str);
+    }
+    __syncthreads();
 
     // 6. Compute shstrtab size and total ELF64 size (thread 0)
     if (tid == 0u) {
@@ -843,7 +875,8 @@ static __global__ void k_elf_emit_tus(
             const SymRec& s = env.syms[i];
             kind = __ldg(&s.kind);
             uint8_t link = __ldg(&s.linkage);
-            if ((kind == SYM_VAR || kind == SYM_FUNC) && link != LINK_LOCAL) {
+            if ((kind == SYM_VAR || kind == SYM_FUNC) && link != LINK_LOCAL &&
+                (__ldg(&s.is_defined) != 0u || (__ldg(&s.is_referenced) & 32u) != 0u)) {
                 keep = true;
                 is_local = (link == LINK_STATIC);
                 uint32_t alen = __ldg(&s.asm_name_len);

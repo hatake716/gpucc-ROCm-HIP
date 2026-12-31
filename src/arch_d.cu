@@ -9,7 +9,12 @@
 #include "gpu_elf.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#include <hipcub/hipcub.hpp>
+namespace cub = hipcub;
+#else
 #include <cub/cub.cuh>
+#endif
 #include <chrono>
 #include <memory>
 #include <unordered_set>
@@ -324,6 +329,7 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
     uint32_t lane = threadIdx.x;
     DeclScratch* my_dscr = &d_decl_scratches[wid];
     while (true) {
+        gpu_warp_loop_barrier();
         if (lane == 0) s_slot = atomicAdd(d_next_tu, 1u);
         __syncwarp();
         uint32_t slot = s_slot;
@@ -867,6 +873,7 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_deferred_inits(
     if (n == 0u) return;
     uint32_t lane = threadIdx.x;
     while (true) {
+        gpu_warp_loop_barrier();
         if (lane == 0) s_idx = atomicAdd(d_next_init, 1u);
         __syncwarp();
         uint32_t slot = s_idx;
@@ -2756,6 +2763,7 @@ __global__ void k_match_func_parens(
     uint32_t* bstk = s_bstack[wid];
 
     while (true) {
+        gpu_warp_loop_barrier();
         uint32_t slot = 0u;
         if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
@@ -4283,9 +4291,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
 
     // Phase 1: FUSED Skeletons + Solo-SM Heavy Funcs + Dynamic Chunks + Bulk across ALL 82 SMs AT t=0!
     // Eliminates the entire serial `skel` barrier (~7-10ms/wave)!
-    uint32_t smid = 0u;
-    asm("mov.u32 %0, %%smid;" : "=r"(smid));
-    smid &= 127u;
+    uint32_t smid = gpu_get_smid();
 
     uint32_t* d_sm_owner = d_sm_heavy ? (d_sm_heavy + 132) : nullptr;
     bool is_sm_primary = (!d_sm_owner) ? true : (atomicCAS(&d_sm_owner[smid], 0u, 1u) == 0u);
@@ -4317,32 +4323,32 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             }
         } else {
             uint64_t w0 = clock64();
-            while (*((volatile uint32_t*)&d_heavy_armed[0]) < n_solo_cap && (clock64() - w0) < 131072ULL) {}
+            while (gpu_load_acquire_agent(&d_heavy_armed[0]) < n_solo_cap && (clock64() - w0) < 131072ULL) {}
         }
     }
 
     const uint32_t n_arm = (total_top == 0u) ? ((num_jobs < 24u) ? num_jobs : 24u) : 0u;
     if (!is_sm_primary && d_sm_heavy && d_heavy_armed && n_arm > 0u) {
         uint64_t w0 = clock64();
-        while (*((volatile uint32_t*)d_heavy_armed) < n_arm && (clock64() - w0) < 65536ULL) {}
+        while (gpu_load_acquire_agent(d_heavy_armed) < n_arm && (clock64() - w0) < 65536ULL) {}
     }
 
     const uint32_t rem_solo = (n_solo_total > drain_lim) ? (n_solo_total - drain_lim) : 0u;
     bool first_primary = is_sm_primary;
     while (true) {
-        if (!is_sm_primary && d_sm_heavy && *((volatile uint32_t*)&d_sm_heavy[smid]) != 0u) {
-            if (*((volatile uint32_t*)d_next_job) >= num_jobs &&
-                *((volatile uint32_t*)&d_par_sched[1u]) >= n_par_funcs &&
-                *((volatile uint32_t*)&d_heavy_armed[3]) >= rem_solo) {
+        if (!is_sm_primary && d_sm_heavy && gpu_load_acquire_agent(&d_sm_heavy[smid]) != 0u) {
+            if (gpu_load_relaxed_agent(d_next_job) >= num_jobs &&
+                gpu_load_relaxed_agent(&d_par_sched[1u]) >= n_par_funcs &&
+                gpu_load_relaxed_agent(&d_heavy_armed[3]) >= rem_solo) {
                 uint32_t any_m = 0u;
-                for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= *((volatile uint32_t*)&d_par_sched[2u + w]);
+                for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= gpu_load_acquire_agent(&d_par_sched[2u + w]);
                 if (!any_m) break;
             }
             __nanosleep(4096u);
             continue;
         }
         // 1. Drain remaining skeletons immediately across all active SMs!
-        if (n_par_funcs > 0u && *((volatile uint32_t*)&d_par_sched[0u]) < n_par_funcs) {
+        if (n_par_funcs > 0u && gpu_load_relaxed_agent(&d_par_sched[0u]) < n_par_funcs) {
             uint32_t ord_pf = atomicAdd(&d_par_sched[0u], 1u);
             if (ord_pf < n_par_funcs) {
                 uint32_t pf = d_par_sched[32u + PAR_MAX_FUNCS + ord_pf];
@@ -4354,7 +4360,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (n_par_chunks > 0u) {
             uint32_t claimed_cid = UINT32_MAX;
             for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) {
-                uint32_t m = *((volatile uint32_t*)&d_par_sched[2u + w]);
+                uint32_t m = gpu_load_acquire_agent(&d_par_sched[2u + w]);
                 if (!m) continue;
                 uint32_t b = (uint32_t)(__ffs((int)m) - 1);
                 uint32_t pf = (w << 5) | b;
@@ -4374,7 +4380,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             }
         }
         // 3. Drain remaining heavy unsplit solo items [drain_lim .. n_solo_total)!
-        if (rem_solo > 0u && d_heavy_armed && *((volatile uint32_t*)&d_heavy_armed[3]) < rem_solo) {
+        if (rem_solo > 0u && d_heavy_armed && gpu_load_relaxed_agent(&d_heavy_armed[3]) < rem_solo) {
             uint32_t h2 = atomicAdd(&d_heavy_armed[3], 1u);
             if (h2 < rem_solo) {
                 run_solo_item(d_solo_ids[drain_lim + h2]);
@@ -4385,10 +4391,10 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         uint32_t fslot = atomicAdd(d_next_job, 1u);
         if (fslot >= num_jobs) {
             // Check if all skeletons finished AND all ready chunks drained
-            if (*((volatile uint32_t*)&d_par_sched[1u]) >= n_par_funcs &&
-                (!d_heavy_armed || *((volatile uint32_t*)&d_heavy_armed[3]) >= rem_solo)) {
+            if (gpu_load_relaxed_agent(&d_par_sched[1u]) >= n_par_funcs &&
+                (!d_heavy_armed || gpu_load_relaxed_agent(&d_heavy_armed[3]) >= rem_solo)) {
                 uint32_t any_m = 0u;
-                for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= *((volatile uint32_t*)&d_par_sched[2u + w]);
+                for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= gpu_load_acquire_agent(&d_par_sched[2u + w]);
                 if (!any_m) break;
                 continue; // grab remaining chunk right away!
             }
@@ -4402,7 +4408,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[fslot] : fslot;
         if (d_job_par_id) {
             if (use_cas_claim) {
-                if (*((volatile uint32_t*)&d_job_par_id[jid]) != UINT32_MAX ||
+                if (gpu_load_relaxed_agent(&d_job_par_id[jid]) != UINT32_MAX ||
                     atomicCAS(&d_job_par_id[jid], UINT32_MAX, 0xFFFFFFFBu) != UINT32_MAX) {
                     if (is_first_arm && d_heavy_armed) atomicAdd(d_heavy_armed, 1u);
                     continue;

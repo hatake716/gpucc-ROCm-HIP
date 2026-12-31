@@ -775,13 +775,16 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     posix_spawn_file_actions_addclose(&fa, pfd[0]);
     posix_spawn_file_actions_addclose(&fa, pfd[1]);
 
-    char* argv[] = { (char*)"as", (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
+    const char* as_bin = getenv("GPUCC_AS");
+    if (!as_bin || !as_bin[0]) as_bin = "as";
+    char* argv[] = { const_cast<char*>(as_bin), (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
     pid_t cpid = -1;
-    int rc = posix_spawn(&cpid, "/usr/bin/as", &fa, nullptr, argv, environ);
+    int rc = posix_spawnp(&cpid, as_bin, &fa, nullptr, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     close(pfd[0]);
 
     if (rc != 0) {
+        fprintf(stderr, "gpucc: posix_spawnp(%s) failed: %s\n", as_bin, strerror(rc));
         close(pfd[1]);
         return false;
     }

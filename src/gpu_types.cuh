@@ -305,7 +305,7 @@ __device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
     if (base == TID_I8)   return TID_CHARPTR;
     if (base < env.max_types) {
         uint32_t cached = env.single_threaded ? env.types[base].ptr_tid
-                                              : *((const volatile uint32_t*)&env.types[base].ptr_tid);
+                                              : gpu_load_acquire_agent(&env.types[base].ptr_tid);
         if (cached != UINT32_MAX && cached < env.max_types) return cached;
     }
     TypeRec t{};
@@ -561,7 +561,7 @@ __device__ inline int32_t tu_find_sym(
     // Only fall back to volatile (L1-bypass) if not found (rare implicit extern added concurrently during ParseIR).
     int32_t ro_hit = tu_find_sym_ro(env, src, htab, h, name, len);
     if (ro_hit >= 0) return ro_hit;
-    int32_t idx = *((const volatile int32_t*)&htab[(uint32_t)(h & (TU_SYM_HASH_CAP - 1))]);
+    int32_t idx = gpu_load_acquire_agent(&htab[(uint32_t)(h & (TU_SYM_HASH_CAP - 1))]);
     int steps = 0;
     while (idx >= 0 && (uint32_t)idx < env.max_syms && steps++ < 4096) {
         const SymRec& s = env.syms[idx];
@@ -569,7 +569,7 @@ __device__ inline int32_t tu_find_sym(
             dev_streq(tu_str_ptr(env, src, s.name_off), s.name_len, name, len)) {
             return idx;
         }
-        idx = *((const volatile int32_t*)&s.next_hash);
+        idx = gpu_load_acquire_agent(&s.next_hash);
     }
     return -1;
 }
@@ -676,7 +676,7 @@ __device__ inline int32_t tu_add_sym(
     env.syms[idx].next_hash = -1;
     uint32_t slot = (uint32_t)(rec.name_hash & (TU_SYM_HASH_CAP - 1));
     // Proper lock-free CAS prepend with threadfence so readers NEVER see uninitialized next_hash!
-    int32_t old = *((volatile int32_t*)&htab[slot]);
+    int32_t old = gpu_load_acquire_agent(&htab[slot]);
     for (int tries = 0; tries < 64; tries++) {
         env.syms[idx].next_hash = old;
         __threadfence();

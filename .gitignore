@@ -10,3 +10,6 @@ __pycache__/
 demo/gcc-linux/
 demo/gpucc-linux/
 demo/work/
+.work/
+result
+result-*

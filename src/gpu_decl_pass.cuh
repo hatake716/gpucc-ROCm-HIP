@@ -5747,6 +5747,7 @@ static __device__ __noinline__ void warp_exec_general_braced_array(
     uint32_t p_cur = is_slice ? lbrace : (lbrace + 1u);
     uint32_t cur_idx = 0;
     while (true) {
+        gpu_warp_loop_barrier();
         uint32_t batch_n = 0;
         if (lane == 0) {
             while (p_cur < rbrace && batch_n < 32u) {
@@ -6807,6 +6808,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
         __syncwarp();
         TokCursor cur{&ts, di.lbrace + 1u, di.rbrace + 1u, dsh_ptr};
         while (true) {
+            gpu_warp_loop_barrier();
             if (lane == 0) {
                 ws.cmd = 0u;
                 while (cur.pos < ws.gs_end_rb && cur.kind() != TK_RBRACE && (ws.gs_fidx < ws.gs_nfields || cur.kind() == TK_DOT)) {
@@ -9904,6 +9906,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
     }
 
     while (true) {
+        gpu_warp_loop_barrier();
         if (lane == 0) {
             uint32_t prev_cmd = ws.cmd;
             ws.cmd = 0;

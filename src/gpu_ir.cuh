@@ -932,6 +932,7 @@ __global__ void k_arch_d_opt_regalloc(
     uint32_t lane    = threadIdx.x & 31u;
     OptWarpSmem& ws  = s_warps[warp_id];
     while (true) {
+        gpu_warp_loop_barrier();
         uint32_t slot = 0u;
         if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
@@ -1216,6 +1217,7 @@ __global__ void k_arch_d_lower_x86(
 {
     uint32_t lane = threadIdx.x & 31u;
     while (true) {
+        gpu_warp_loop_barrier();
         uint32_t slot = 0u;
         if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);

@@ -1,5 +1,5 @@
 #pragma once
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -39,11 +39,15 @@ inline const GpuDevInfo& gpu_dev_info() {
 
 template <typename KernelT>
 inline void gpu_prefer_max_l1(KernelT kernel) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     if (gpu_dev_info().cc_major >= 7) {
         cudaFuncSetAttribute((const void*)kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             cudaSharedmemCarveoutMaxL1);
     }
+#else
+    (void)kernel;
+#endif
 }
 
 // ============================================================

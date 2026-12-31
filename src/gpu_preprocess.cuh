@@ -1,6 +1,11 @@
 #pragma once
 #include "common.cuh"
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#include <hipcub/hipcub.hpp>
+namespace cub = hipcub;
+#else
 #include <cub/cub.cuh>
+#endif
 #include <vector>
 #include <algorithm>
 
@@ -276,13 +281,21 @@ struct PpDepLog {
 };
 
 __device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return __hip_atomic_load(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
     uint32_t v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 
 __device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v));
+#endif
 }
 
 struct PpTuState {
@@ -7870,7 +7883,7 @@ __global__ void k_vfs_fold_tmpl_ifdefs(
 }
 
 // Pass 0.5c: Zero-divergence work-stealing evaluator folding template-pure #if/#elif (e.g. IS_ENABLED(CONFIG_*))!
-__global__ __launch_bounds__(1, 16) void k_vfs_fold_tmpl_ifs(
+__global__ GPUCC_LAUNCH_BOUNDS(1, 16) void k_vfs_fold_tmpl_ifs(
     GpuVfs vfs, PpVfsShared sh,
     const PpTuState* __restrict__ d_tmpl_state,
     VfsDirEntry* __restrict__ d_dirs,
@@ -8733,7 +8746,7 @@ __device__ __noinline__ void pp_commit_p1hdr_ni(
 // 32-lane Warp-Parallel p1hdr DEF+CHUNK Batch Replay + Dep-Verified IfFbCache!)
 // Any TU hitting computed #include MACRO or uncached #if fallback cleanly aborts to k_pp_skeleton!
 // ============================================================
-__global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 2) void k_pp_skeleton_fast(
     GpuVfs vfs, PpVfsShared sh,
     const TuDesc* __restrict__ d_tus,
     uint32_t num_tus,
@@ -8773,6 +8786,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
     PpScratch scr{d_scratch_all + (size_t)wid * scratch_per_worker, 0, scratch_per_worker};
 
     while (true) {
+        gpu_warp_loop_barrier();
         if (lane == 0) s_tu = atomicAdd(d_next_tu, 1u);
         __syncwarp();
         uint32_t tu = s_tu;
@@ -9651,7 +9665,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
 
 // Persistent work-stealing Pass 1 kernel (full fallback with computed #include & arbitrary #if expansion)
 // 1 warp (32 lanes) per block: all 32 lanes coalesced-uint4 load/flush SMEM in ~0.001ms; lane 0 runs at 20-cycle SMEM latency!
-__global__ __launch_bounds__(32, 2) void k_pp_skeleton(
+__global__ GPUCC_LAUNCH_BOUNDS(32, 2) void k_pp_skeleton(
     GpuVfs vfs, PpVfsShared sh,
     const TuDesc* __restrict__ d_tus,
     uint32_t num_tus,
@@ -9688,6 +9702,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     PpScratch scr{d_scratch_all + (size_t)wid * scratch_per_worker, 0, scratch_per_worker};
 
     while (true) {
+        gpu_warp_loop_barrier();
         if (lane == 0) s_tu = atomicAdd(d_next_tu, 1u);
         __syncwarp();
         uint32_t idx = s_tu;
@@ -10994,6 +11009,7 @@ __global__ void k_pp_fast_resolve(
     uint32_t loaded_tu = UINT32_MAX;
 
     while (true) {
+        gpu_warp_loop_barrier();
         if (threadIdx.x == 0) s_tile_idx = atomicAdd(d_next_tile, 1u);
         __syncthreads();
         uint32_t t_idx = s_tile_idx;
@@ -11067,7 +11083,7 @@ __global__ void k_pp_fast_resolve(
 // Phase 2b: Zero-divergence 1-thread-per-warp TU-Sorted L2-Friendly Macro Expander (<<<min(misses, 984), 1>>>)!
 // Zero __syncthreads() barrier stalls (100% worker utilization!), 64KB L1/SM, 100% pure LDS/STS SMEM s_stk,
 // and TU-grouped d_sorted_cids keeps only ~10 TUs active at once -> bloom + hash_head + macros fit 100% in 6MB L2!
-__global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
+__global__ GPUCC_LAUNCH_BOUNDS(1, 16) void k_pp_expand_misses(
     GpuVfs vfs, PpVfsShared sh, PpHdrCacheDev hc,
     const PpTuState* __restrict__ d_states,
     const PpChunk* __restrict__ d_chunks,

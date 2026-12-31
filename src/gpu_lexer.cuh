@@ -1,6 +1,11 @@
 #pragma once
 #include "common.cuh"
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#include <hipcub/hipcub.hpp>
+namespace cub = hipcub;
+#else
 #include <cub/cub.cuh>
+#endif
 
 // ============================================================
 // Data-Parallel 9-State Lexical DFA Monoid Prefix Scan

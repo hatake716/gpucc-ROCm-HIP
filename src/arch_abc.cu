@@ -4,7 +4,12 @@
 #include "gpu_decl_pass.cuh"
 #include "gpu_func_codegen.cuh"
 #include "gpu_elf.cuh"
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#include <hipcub/hipcub.hpp>
+namespace cub = hipcub;
+#else
 #include <cub/cub.cuh>
+#endif
 #include <chrono>
 
 __global__ void k_compact_func_jobs_c(

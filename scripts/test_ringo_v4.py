@@ -45,10 +45,6 @@ CPU_KERNEL = Path("/run/booted-system/kernel")
 RUST_LIB_SRC = "/nix/store/2fa25yxrlykhsgzfc8jqch7k4hqs1bcz-rust-lib-src"
 LIBCLANG_PATH = "/nix/store/aw6gxnsbwzds567hrcchaw4fbzn3kpsd-clang-23.1.7-lib/lib"
 KERNEL_EXTRA_PATH = (
-    "/nix/store/12c6s8qd1yq03jsz79kc65gzxfyv0xvb-diffutils-3.12/bin:"
-    "/nix/store/2hsp19m2pcibcan76xlpc4rq2j925arm-rust-bindgen-unwrapped-0.73.2/bin:"
-    "/nix/store/c46schzqhspi9mwzyr64xyn4blb6w67y-rustc-wrapper-1.100.1/bin:"
-    "/nix/store/g9bwf71ni7fyxy61ypyj1ycjg4kvwy5c-clang-23.1.7/bin:"
     "/nix/store/k2a7gww6i1lw3fxa83bmldmg7v296r3k-gnumake-4.4.1/bin:"
     "/nix/store/xpr2di452kmp3a60inpzr51drpfd9gxw-gcc-wrapper-16.2.0/bin:"
     "/nix/store/yrfxs4aqh1incmyndwblcpdys4aiqb7r-binutils-wrapper-2.46.1/bin"
@@ -239,16 +235,10 @@ def stem_ident(src_rel):
     return "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in s)
 
 
-def parse_kbuild_tu_flags(args, src_rel):
-    """Extract (non_inc_flags, inc_list, tu_meta) with unconditional KBUILD_* -> __GPUCC_TU_*__."""
-    non_inc = []
-    incs = []
-    meta = {
-        "basename": "",
-        "modname": "",
-        "modident": "",
-        "modfile": "",
-    }
+def normalize_kbuild_flags(args, src_rel):
+    """Extract compiler flags for gpucc, preserving exact KBUILD_MODNAME when it differs from stem."""
+    stem_id = stem_ident(src_rel)
+    gpu_flags = []
     i = 0
     keep_single = {
         "-nostdinc",
@@ -260,130 +250,65 @@ def parse_kbuild_tu_flags(args, src_rel):
         "-fno-PIE",
         "-fno-pie",
     }
-    inc_slot = None
-
-    def record_inc(flag_kind, dir_val):
-        nonlocal inc_slot
-        if inc_slot is None:
-            inc_slot = len(non_inc)
-            non_inc.append("__INC_PLACEHOLDER__")
-        incs.append((flag_kind, dir_val))
-
-    def rewrite_kbuild_def(body):
-        for prefix, mkey, macro_tok in (
-            ("KBUILD_BASENAME=", "basename", "__GPUCC_TU_BASENAME__"),
-            ("KBUILD_MODNAME=", "modname", "__GPUCC_TU_MODNAME__"),
-            ("__KBUILD_MODNAME=", "modident", "__GPUCC_TU_MODIDENT__"),
-            ("KBUILD_MODFILE=", "modfile", "__GPUCC_TU_MODFILE__"),
-        ):
-            if body.startswith(prefix):
-                rhs = body[len(prefix):]
-                if "\t" not in rhs and "\n" not in rhs:
-                    meta[mkey] = rhs
-                    return prefix + macro_tok
-                return body
-        return body
-
     while i < len(args):
         a = args[i]
-        if a in keep_single or a.startswith("-mcmodel=") or a.startswith("-std="):
-            non_inc.append(a)
+        if a in keep_single:
+            gpu_flags.append(a)
+        elif a.startswith("-mcmodel="):
+            gpu_flags.append(a)
+        elif a.startswith("-std="):
+            gpu_flags.append(a)
         elif a in ("-I", "-isystem", "-D", "-U", "-include", "-imacros") and i + 1 < len(args):
             val = args[i + 1]
-            if a in ("-I", "-isystem"):
-                if "/lib/clang/" in val:
-                    i += 2
-                    continue
-                record_inc(a, val)
+            if a in ("-I", "-isystem") and "/lib/clang/" in val:
                 i += 2
                 continue
             if a == "-D":
                 if val == "WARN_CONTEXT_ANALYSIS":
                     i += 2
                     continue
-                val = rewrite_kbuild_def(val)
-            non_inc.extend([a, val])
+                if val.startswith("KBUILD_MODFILE="):
+                    val = "KBUILD_MODFILE=__GPUCC_STEM__"
+                elif val.startswith("KBUILD_BASENAME="):
+                    val = "KBUILD_BASENAME=__GPUCC_STEM__"
+                elif val.startswith("KBUILD_MODNAME="):
+                    mn = val.split("=", 1)[1].strip('"')
+                    if mn == stem_id:
+                        val = "KBUILD_MODNAME=__GPUCC_STEM__"
+                elif val.startswith("__KBUILD_MODNAME="):
+                    mn = val.split("=", 1)[1]
+                    if mn == stem_id:
+                        val = "__KBUILD_MODNAME=__GPUCC_IDENT__"
+            gpu_flags.extend([a, val])
             i += 1
         elif a.startswith(("-I", "-isystem", "-D", "-U")):
-            if a.startswith(("-I", "-isystem")):
-                if "/lib/clang/" in a:
-                    i += 1
-                    continue
-                pref = "-isystem" if a.startswith("-isystem") else "-I"
-                record_inc(pref, a[len(pref):])
+            if a.startswith(("-I", "-isystem")) and "/lib/clang/" in a:
                 i += 1
                 continue
             if a == "-DWARN_CONTEXT_ANALYSIS":
                 i += 1
                 continue
-            if a.startswith("-D"):
-                a = "-D" + rewrite_kbuild_def(a[2:])
-            non_inc.append(a)
+            if a.startswith("-DKBUILD_MODFILE="):
+                a = "-DKBUILD_MODFILE=__GPUCC_STEM__"
+            elif a.startswith("-DKBUILD_BASENAME="):
+                a = "-DKBUILD_BASENAME=__GPUCC_STEM__"
+            elif a.startswith("-DKBUILD_MODNAME="):
+                mn = a.split("=", 1)[1].strip('"')
+                if mn == stem_id:
+                    a = "-DKBUILD_MODNAME=__GPUCC_STEM__"
+            elif a.startswith("-D__KBUILD_MODNAME="):
+                mn = a.split("=", 1)[1]
+                if mn == stem_id:
+                    a = "-D__KBUILD_MODNAME=__GPUCC_IDENT__"
+            gpu_flags.append(a)
         i += 1
 
     # Add GNU C identity expected by gpucc & kernel headers (omit __OPTIMIZE__ globally to avoid
     # __compiletime_assert_* / fortify externs; include fortify-string.h only for lib/string_helpers.c).
-    non_inc.extend(["-D__GNUC__=13", "-D__GNUC_MINOR__=3", "-D__GNUC_PATCHLEVEL__=0"])
+    gpu_flags.extend(["-D__GNUC__=13", "-D__GNUC_MINOR__=3", "-D__GNUC_PATCHLEVEL__=0"])
     if src_rel == "lib/string_helpers.c":
-        non_inc.extend(["-include", "include/linux/fortify-string.h"])
-    return tuple(non_inc), tuple(incs), meta
-
-
-def group_tus_for_manifest(tus):
-    by_non_inc = collections.defaultdict(list)
-    for it in tus:
-        non_inc, incs, meta = parse_kbuild_tu_flags(it["args"], it["src"])
-        by_non_inc[non_inc].append((it, incs, meta))
-
-    raw_groups = collections.defaultdict(list)
-    for non_inc, entries in by_non_inc.items():
-        base_incs = collections.Counter(incs for _, incs, _ in entries).most_common(1)[0][0]
-        base_len = len(base_incs)
-
-        def build_flg(shared_incs):
-            out = []
-            flat_inc = [x for pair in shared_incs for x in pair]
-            placed = False
-            for tok in non_inc:
-                if tok == "__INC_PLACEHOLDER__":
-                    out.extend(flat_inc)
-                    placed = True
-                else:
-                    out.append(tok)
-            if not placed:
-                out = flat_inc + out
-            return tuple(out)
-
-        base_flg = build_flg(base_incs)
-        for it, incs, meta in entries:
-            m = dict(meta)
-            if len(incs) >= base_len and incs[:base_len] == base_incs:
-                m["extra_inc_dirs"] = [val for _, val in incs[base_len:]]
-                raw_groups[base_flg].append((it, m))
-            else:
-                m["extra_inc_dirs"] = []
-                raw_groups[build_flg(incs)].append((it, m))
-
-    ordered = []
-    for flg, items_meta in sorted(raw_groups.items(), key=lambda kv: (-len(kv[1]), kv[1][0][0]["src"])):
-        sub_batches = []
-        seen_per_batch = []
-        for entry in items_meta:
-            src_key = os.path.normpath(entry[0]["src"])
-            placed = False
-            for sb, seen in zip(sub_batches, seen_per_batch):
-                if src_key not in seen:
-                    seen.add(src_key)
-                    sb.append(entry)
-                    placed = True
-                    break
-            if not placed:
-                sub_batches.append([entry])
-                seen_per_batch.append({src_key})
-        for sb in sub_batches:
-            ordered.append((flg, sb))
-    ordered.sort(key=lambda kv: (-len(kv[1]), kv[1][0][0]["src"]))
-    return ordered
+        gpu_flags.extend(["-include", "include/linux/fortify-string.h"])
+    return tuple(gpu_flags)
 
 
 def parse_gpucc_profile(text):
@@ -410,13 +335,17 @@ def run_gpucc_probe(limit=10):
     shutil.rmtree(probe_dir, ignore_errors=True)
     probe_dir.mkdir(parents=True)
 
-    ordered = group_tus_for_manifest(items)
+    groups = collections.defaultdict(list)
+    for it in items:
+        flg = normalize_kbuild_flags(it["args"], it["src"])
+        groups[flg].append(it)
 
-    print(f"==> Running GPUCC probe on {len(items)} TUs across {len(ordered)} flag group(s)...")
-    for g_idx, (flg, gitems) in enumerate(ordered):
-        gdir = probe_dir / f"g{g_idx:04d}"
-        r, _ = run_gpucc_batch(GPUCC, flg, gitems, gdir, sock_path=None, timeout_s=180)
-        print(f"Group {g_idx} ({len(gitems)} TUs) rc={r.returncode}")
+    print(f"==> Running GPUCC probe on {len(items)} TUs across {len(groups)} flag group(s)...")
+    for g_idx, (flg, gitems) in enumerate(groups.items()):
+        srcs = [it["src"] for it in gitems]
+        cmd = [str(GPUCC), "--arch=D", "--profile", "--outdir", str(probe_dir)] + list(flg) + srcs
+        r = subprocess.run(cmd, cwd=KDIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        print(f"Group {g_idx} ({len(srcs)} TUs) rc={r.returncode}")
         if r.stdout:
             print(r.stdout)
         if r.stderr:
@@ -430,30 +359,19 @@ def gpu_env():
     return env
 
 
-def run_gpucc_batch(exe, flg, items_meta, out_dir, sock_path=None, timeout_s=180):
+def run_gpucc_batch(exe, flg, srcs, out_dir, sock_path=None, timeout_s=180):
     out_dir.mkdir(parents=True, exist_ok=True)
-    srcs = [it["src"] for it, _ in items_meta]
-    outs = expected_obj_paths(srcs, out_dir)
-    tsv_lines = []
-    for (it, meta), out_p in zip(items_meta, outs):
-        cols = [
-            it["src"],
-            str(out_p),
-            meta["basename"],
-            meta["modname"],
-            meta["modident"],
-            meta["modfile"],
-        ] + meta.get("extra_inc_dirs", [])
-        tsv_lines.append("\t".join(cols))
-    tsv_path = out_dir / "tu_manifest.tsv"
-    tsv_path.write_text("\n".join(tsv_lines) + "\n")
-
     cmd = [str(exe)]
     if sock_path is not None:
         cmd.extend(["--daemon-sock", str(sock_path)])
-    cmd.extend(["--arch=D", "--profile", "--batch-size", "320"])
+    cmd.extend(["--arch=D", "--profile", "--batch-size", "320", "--outdir", str(out_dir)])
     cmd.extend(list(flg))
-    cmd.extend(["--tu-manifest", str(tsv_path)])
+    if len(srcs) > 8:
+        flist = out_dir / "filelist.txt"
+        flist.write_text("\n".join(srcs) + "\n")
+        cmd.append(f"@{flist}")
+    else:
+        cmd.extend(srcs)
     t0 = time.perf_counter()
     r = subprocess.run(cmd, cwd=KDIR, env=gpu_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_s)
     dt = time.perf_counter() - t0
@@ -491,7 +409,10 @@ def phase_compile():
     if sock_path.exists():
         sock_path.unlink()
 
-    ordered = group_tus_for_manifest(c_tus)
+    groups = collections.defaultdict(list)
+    for it in c_tus:
+        groups[normalize_kbuild_flags(it["args"], it["src"])].append(it)
+    ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[1][0]["src"]))
     print(f"==> Phase 2: Compiling {len(c_tus)} built-in C TUs across {len(ordered)} flag groups on RX 7800 XT...")
 
     compiled_map = {}  # obj_rel -> built_path
@@ -502,9 +423,9 @@ def phase_compile():
     try:
         for g_idx, (flg, gitems) in enumerate(ordered):
             gdir = comp_dir / f"g{g_idx:04d}"
-            srcs = [it["src"] for it, _ in gitems]
+            srcs = [it["src"] for it in gitems]
             try:
-                r, dt = run_gpucc_batch(GPUCC_CLIENT, flg, gitems, gdir, sock_path=sock_path, timeout_s=180)
+                r, dt = run_gpucc_batch(GPUCC_CLIENT, flg, srcs, gdir, sock_path=sock_path, timeout_s=180)
                 rc = r.returncode
             except subprocess.TimeoutExpired:
                 r = None
@@ -514,9 +435,9 @@ def phase_compile():
             prof = parse_gpucc_profile(r.stdout) if (r and r.stdout) else {}
             if rc == 0:
                 outs = expected_obj_paths(srcs, gdir)
-                missing = [it["src"] for (it, _), p in zip(gitems, outs) if not p.exists()]
+                missing = [it["src"] for it, p in zip(gitems, outs) if not p.exists()]
                 if not missing:
-                    for (it, _), p in zip(gitems, outs):
+                    for it, p in zip(gitems, outs):
                         compiled_map[it["obj"]] = p
                     group_stats.append({"group": g_idx, "tus": len(srcs), "rc": 0, "wall_s": round(dt, 4), "prof": prof})
                     if g_idx < 5 or (g_idx + 1) % 25 == 0 or g_idx == len(ordered) - 1:
@@ -528,11 +449,10 @@ def phase_compile():
                 print(f"  [group {g_idx:3d}] FAILED ({len(srcs)} TUs, rc={rc}, {dt:.2f}s): {err_tail}")
 
             # Retry individually to pinpoint any exact failing TU(s)
-            for s_idx, entry in enumerate(gitems):
-                it, _ = entry
+            for s_idx, it in enumerate(gitems):
                 sdir = gdir / f"iso_{s_idx:04d}"
                 try:
-                    sr, sdt = run_gpucc_batch(GPUCC_CLIENT, flg, [entry], sdir, sock_path=sock_path, timeout_s=30)
+                    sr, sdt = run_gpucc_batch(GPUCC_CLIENT, flg, [it["src"]], sdir, sock_path=sock_path, timeout_s=30)
                     src_rc = sr.returncode
                 except subprocess.TimeoutExpired:
                     sr = None
@@ -556,8 +476,8 @@ def phase_compile():
     cold_dir = WORK / "bench_cold"
     shutil.rmtree(cold_dir, ignore_errors=True)
     cold_flg, cold_items = ordered[0]
-    cold_srcs = [it["src"] for it, _ in cold_items]
-    cold_r, cold_dt = run_gpucc_batch(GPUCC, cold_flg, cold_items, cold_dir, sock_path=None, timeout_s=180)
+    cold_srcs = [it["src"] for it in cold_items]
+    cold_r, cold_dt = run_gpucc_batch(GPUCC, cold_flg, cold_srcs, cold_dir, sock_path=None, timeout_s=180)
     cold_prof = parse_gpucc_profile(cold_r.stdout) if cold_r.stdout else {}
     print(f"==> Group 0 ({len(cold_srcs)} TUs) benchmark: cold={cold_dt:.3f}s (GPU={cold_prof.get('GPU_Total', 0):.1f}ms) vs warm={group_stats[0]['wall_s'] if group_stats else -1:.3f}s")
 

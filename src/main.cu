@@ -40,7 +40,6 @@ static std::string resolve_builtin_inc() {
 
 struct CliOpts {
     std::vector<std::string> inputs;
-    std::vector<TuManifestMeta> tu_meta;
     std::vector<std::string> link_inputs;
     std::vector<std::string> link_flags;
     std::vector<std::string> inc_dirs;
@@ -58,8 +57,6 @@ struct CliOpts {
     bool nostdinc = false;
     bool is_c11 = false;
     bool show_help = false;
-    bool has_tu_manifest = false;
-    bool has_manifest_out_paths = false;
     uint32_t compile_flags = CF_NONE;
 };
 
@@ -110,7 +107,6 @@ static void print_usage(FILE* fp) {
         "  -o <file>              Output executable (or object file with -c)\n"
         "  -c                     Compile to .o object file(s) without linking\n"
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
-        "  --tu-manifest <tsv>    Tab-separated per-TU manifest (src, out, KBUILD_*, extra -I)\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
         "  -D<name[=val]>         Define preprocessor macro\n"
@@ -144,46 +140,6 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
-        else if (a == "--tu-manifest" && i + 1 < argc) {
-            std::string mpath = argv[++i];
-            std::ifstream mfs(mpath);
-            if (!mfs.is_open()) {
-                fprintf(stderr, "gpucc: cannot open --tu-manifest file: %s\n", mpath.c_str());
-                return false;
-            }
-            opt.has_tu_manifest = true;
-            std::string line;
-            while (std::getline(mfs, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line.empty()) continue;
-                std::vector<std::string> cols;
-                size_t p = 0;
-                while (true) {
-                    size_t tab = line.find('\t', p);
-                    if (tab == std::string::npos) {
-                        cols.push_back(line.substr(p));
-                        break;
-                    }
-                    cols.push_back(line.substr(p, tab - p));
-                    p = tab + 1;
-                }
-                if (cols[0].empty()) continue;
-                opt.inputs.push_back(std::move(cols[0]));
-                TuManifestMeta tm;
-                if (cols.size() > 1 && !cols[1].empty()) {
-                    tm.out_path = std::move(cols[1]);
-                    opt.has_manifest_out_paths = true;
-                }
-                if (cols.size() > 2) tm.basename_val = std::move(cols[2]);
-                if (cols.size() > 3) tm.modname_val  = std::move(cols[3]);
-                if (cols.size() > 4) tm.modident_val = std::move(cols[4]);
-                if (cols.size() > 5) tm.modfile_val  = std::move(cols[5]);
-                for (size_t c = 6; c < cols.size(); c++) {
-                    if (!cols[c].empty()) tm.extra_inc_dirs.push_back(std::move(cols[c]));
-                }
-                opt.tu_meta.push_back(std::move(tm));
-            }
-        }
         else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
         else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
         else if (a == "--profile") { opt.profile = true; }
@@ -243,9 +199,6 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         } else {
             opt.inputs.push_back(a);
         }
-    }
-    if (opt.has_tu_manifest && opt.tu_meta.size() < opt.inputs.size()) {
-        opt.tu_meta.resize(opt.inputs.size());
     }
     return !opt.inputs.empty();
 }
@@ -439,27 +392,12 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
 // ============================================================
 static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     int out_dir_fd = -1;
-    if (!opt.has_manifest_out_paths && !opt.out_dir.empty() && opt.emit_archive.empty()) {
+    if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
         out_dir_fd = ::open(opt.out_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (out_dir_fd < 0) {
             std::error_code ec;
             std::filesystem::create_directories(opt.out_dir, ec);
             out_dir_fd = ::open(opt.out_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        }
-    }
-    if (opt.has_tu_manifest && opt.emit_archive.empty()) {
-        std::unordered_set<std::string> created_dirs;
-        created_dirs.reserve(64);
-        for (const auto& tm : opt.tu_meta) {
-            if (tm.out_path.empty()) continue;
-            size_t sl = tm.out_path.find_last_of('/');
-            if (sl != std::string::npos && sl > 0) {
-                std::string pd = tm.out_path.substr(0, sl);
-                if (created_dirs.insert(pd).second) {
-                    std::error_code ec;
-                    std::filesystem::create_directories(pd, ec);
-                }
-            }
         }
     }
 
@@ -538,20 +476,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         req_key.push_back(enable_pch ? 'P' : 'N');
         req_key.push_back(getenv("GPUCC_NO_COMP_PCH") ? 'S' : 'C');
         req_key.append(std::to_string(max_pchs)); req_key.push_back('\0');
-        for (size_t i = 0; i < opt.inputs.size(); i++) {
-            req_key.append(opt.inputs[i]);
-            if (opt.has_tu_manifest && i < opt.tu_meta.size()) {
-                const auto& tm = opt.tu_meta[i];
-                req_key.push_back('\1'); req_key.append(tm.basename_val);
-                req_key.push_back('\1'); req_key.append(tm.modname_val);
-                req_key.push_back('\1'); req_key.append(tm.modident_val);
-                req_key.push_back('\1'); req_key.append(tm.modfile_val);
-                for (const auto& ed : tm.extra_inc_dirs) {
-                    req_key.push_back('\1'); req_key.append(ed);
-                }
-            }
-            req_key.push_back('\0');
-        }
+        for (const auto& s : opt.inputs) { req_key.append(s); req_key.push_back('\0'); }
     }
 
     std::vector<int32_t> all_tu_fids;
@@ -584,8 +509,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
             enable_pch ? &pch_plan : nullptr, max_pchs,
             daemon ? &daemon->vfs_cache : nullptr,
-            opt.macro_prefix_maps,
-            opt.has_tu_manifest ? &opt.tu_meta : nullptr);
+            opt.macro_prefix_maps);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);
@@ -666,10 +590,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     for (uint32_t pos = 0; pos < total_tus; pos++) {
         uint32_t orig_idx = wave_order[pos];
         bool dup = stem_counts[fast_stem(opt.inputs[orig_idx])] > 1;
-        if (opt.has_tu_manifest && orig_idx < opt.tu_meta.size() && !opt.tu_meta[orig_idx].out_path.empty()) {
-            all_out_paths[pos] = opt.tu_meta[orig_idx].out_path;
-            all_rel_names[pos] = fast_stem(all_out_paths[pos]) + ".o";
-        } else if (total_tus == 1 && !opt.out_file.empty()) {
+        if (total_tus == 1 && !opt.out_file.empty()) {
             all_out_paths[pos] = opt.out_file;
             all_rel_names[pos] = fast_stem(opt.out_file) + ".o";
         } else {
@@ -732,7 +653,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
         ~OutdirPrecreator() { join_all(); }
     } precreator;
-    if (!opt.has_manifest_out_paths && !opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32) {
+    if (!opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32) {
         precreator.start(out_dir_fd, all_rel_names, opt.batch_size, num_waves);
     }
 
@@ -944,7 +865,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         auto tw0 = std::chrono::high_resolution_clock::now();
         bool wave_precreated = precreator.wait_wave(w);
         OutputSink sink;
-        sink.dir_fd = (opt.has_manifest_out_paths || (total_tus == 1 && !opt.out_file.empty())) ? -1 : out_dir_fd;
+        sink.dir_fd = (total_tus == 1 && !opt.out_file.empty()) ? -1 : out_dir_fd;
         sink.archive_path = opt.emit_archive;
         sink.paths.resize(w_count);
         sink.rel_names.resize(w_count);
@@ -1391,7 +1312,7 @@ static int run_daemon_server(const std::string& sock_path) {
 
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     bool auto_link = !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
-                     !opt.has_manifest_out_paths && !has_suffix(opt.out_file, ".o");
+                     !has_suffix(opt.out_file, ".o");
     if (!auto_link) {
         return run_compile(opt, daemon);
     }

@@ -357,16 +357,6 @@ struct VfsFileEntry {
     uint64_t guard_hash;    // 0 if no simple #ifndef GUARD, else FNV-1a of GUARD macro
     uint32_t guard_off;     // offset in vfs_paths
     uint32_t guard_len;
-    uint32_t tu_basename_off; // per-TU __GPUCC_TU_BASENAME__ offset in vfs_paths
-    uint32_t tu_basename_len;
-    uint32_t tu_modname_off;  // per-TU __GPUCC_TU_MODNAME__ offset in vfs_paths
-    uint32_t tu_modname_len;
-    uint32_t tu_modident_off; // per-TU __GPUCC_TU_MODIDENT__ offset in vfs_paths
-    uint32_t tu_modident_len;
-    uint32_t tu_modfile_off;  // per-TU __GPUCC_TU_MODFILE__ offset in vfs_paths
-    uint32_t tu_modfile_len;
-    uint32_t extra_inc_start; // index into GpuVfs::d_extra_inc_ids
-    uint32_t extra_inc_count; // count of per-TU extra -I dirs (after shared_inc_count)
 };
 
 struct VfsLookupSlot {
@@ -393,9 +383,6 @@ struct GpuVfs {
     uint32_t*      d_inc_off;
     uint32_t*      d_inc_len;
     uint32_t       num_inc_dirs;
-    uint32_t       shared_inc_count;  // [0..shared_inc_count-1] shared -I; [shared_inc_count..num_inc_dirs-1] per-TU extra -I
-    uint32_t*      d_extra_inc_ids;   // flat array of inc_dir indices referenced by VfsFileEntry::extra_inc_*
-    uint32_t       num_extra_inc_ids;
 
     // CLI -D predefined macros buffer (already formatted as "#define NAME VAL\n")
     char*          d_predefs;

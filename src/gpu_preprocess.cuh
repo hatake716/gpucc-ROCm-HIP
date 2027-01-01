@@ -511,7 +511,7 @@ __device__ __noinline__ int32_t vfs_lookup_path(const GpuVfs& vfs, const char* p
 __device__ __noinline__ int32_t vfs_resolve_include(
     const GpuVfs& vfs, int32_t cur_file_id,
     const char* rel, uint32_t rel_len,
-    bool is_quoted, bool is_next, int32_t root_file_id = -1)
+    bool is_quoted, bool is_next)
 {
     char cand[384];
     int32_t cur_inc_dir = (cur_file_id >= 0) ? vfs.d_files[cur_file_id].include_dir_id : -1;
@@ -523,44 +523,14 @@ __device__ __noinline__ int32_t vfs_resolve_include(
         if (id >= 0) return id;
     }
 
-    uint32_t shared_lim = (vfs.shared_inc_count > 0u && vfs.shared_inc_count <= vfs.num_inc_dirs)
-                              ? vfs.shared_inc_count
-                              : vfs.num_inc_dirs;
-    if (!(is_next && cur_inc_dir >= (int32_t)shared_lim)) {
-        int start_dir = is_next ? (cur_inc_dir + 1) : 0;
-        if (start_dir < 0) start_dir = 0;
-        for (int d = start_dir; d < (int)shared_lim; d++) {
-            const char* idir = vfs.d_paths + vfs.d_inc_off[d];
-            uint32_t ilen = vfs.d_inc_len[d];
-            uint32_t clen = dev_norm_join_path(idir, ilen, rel, rel_len, cand, 384);
-            int32_t id = vfs_lookup_path(vfs, cand, clen);
-            if (id >= 0) return id;
-        }
-    }
-
-    if (root_file_id >= 0 && root_file_id < (int32_t)vfs.num_files) {
-        const VfsFileEntry& rf = vfs.d_files[root_file_id];
-        if (rf.extra_inc_count > 0u && vfs.d_extra_inc_ids) {
-            uint32_t e_start = 0u;
-            if (is_next && cur_inc_dir >= (int32_t)shared_lim) {
-                e_start = rf.extra_inc_count;
-                for (uint32_t ei = 0u; ei < rf.extra_inc_count; ei++) {
-                    if ((int32_t)vfs.d_extra_inc_ids[rf.extra_inc_start + ei] == cur_inc_dir) {
-                        e_start = ei + 1u;
-                        break;
-                    }
-                }
-            }
-            for (uint32_t ei = e_start; ei < rf.extra_inc_count; ei++) {
-                uint32_t d = vfs.d_extra_inc_ids[rf.extra_inc_start + ei];
-                if (d >= vfs.num_inc_dirs) continue;
-                const char* idir = vfs.d_paths + vfs.d_inc_off[d];
-                uint32_t ilen = vfs.d_inc_len[d];
-                uint32_t clen = dev_norm_join_path(idir, ilen, rel, rel_len, cand, 384);
-                int32_t id = vfs_lookup_path(vfs, cand, clen);
-                if (id >= 0) return id;
-            }
-        }
+    int start_dir = is_next ? (cur_inc_dir + 1) : 0;
+    if (start_dir < 0) start_dir = 0;
+    for (int d = start_dir; d < (int)vfs.num_inc_dirs; d++) {
+        const char* idir = vfs.d_paths + vfs.d_inc_off[d];
+        uint32_t ilen = vfs.d_inc_len[d];
+        uint32_t clen = dev_norm_join_path(idir, ilen, rel, rel_len, cand, 384);
+        int32_t id = vfs_lookup_path(vfs, cand, clen);
+        if (id >= 0) return id;
     }
     return -1;
 }
@@ -925,12 +895,7 @@ __device__ __noinline__ void pp_ccache_store(
     ce.tag = cc->seq; ce._pad = 0u;
 }
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-// 28 * 200B = 5,600B LDS -> 11 blocks/CU (660 active waves on 60-CU RDNA3) while avoiding giant spills
-static constexpr int PP_ITER_MAX_STK = 28;
-#else
 static constexpr int PP_ITER_MAX_STK = 36;
-#endif
 
 // Packed invariant context for pp_expand_buffer & pp_substitute_and_expand
 // (1 register instead of 28 ABI parameter registers -> slashes recursive stack spills!)
@@ -1008,8 +973,6 @@ __device__ __forceinline__ bool pp_is_special_builtin(const char* s, uint32_t il
     if (ilen == 15u) return dev_streq_cstr(s, 15, "__GPUCC_IDENT__");
     if (ilen == 17u) return dev_streq_cstr(s, 17, "__GPUCC_MODSTEM__") || dev_streq_cstr(s, 17, "__GPUCC_MODFILE__");
     if (ilen == 18u) return dev_streq_cstr(s, 18, "__GPUCC_MODIDENT__");
-    if (ilen == 20u) return dev_streq_cstr(s, 20, "__GPUCC_TU_MODNAME__") || dev_streq_cstr(s, 20, "__GPUCC_TU_MODFILE__");
-    if (ilen == 21u) return dev_streq_cstr(s, 21, "__GPUCC_TU_BASENAME__") || dev_streq_cstr(s, 21, "__GPUCC_TU_MODIDENT__");
     return false;
 }
 
@@ -1057,22 +1020,6 @@ __device__ __forceinline__ void pp_emit_tu_modfile(CtxT& ctx, OutT& out) {
         if (e0 > 0) out.puts(p, e0);
     }
     out.putc('"');
-}
-
-template <typename CtxT, typename OutT>
-__device__ __forceinline__ void pp_emit_tu_manifest_field(CtxT& ctx, OutT& out, int which) {
-    ctx.used_dynamic_builtin = true;
-    ctx.used_noncacheable_builtin = true;
-    const GpuVfs& vfs = *ctx.vfs;
-    int32_t fid = (ctx.st && ctx.st->root_file_id >= 0) ? ctx.st->root_file_id : ctx.file_id;
-    if (fid < 0 || fid >= (int32_t)vfs.num_files) return;
-    const VfsFileEntry& f = vfs.d_files[fid];
-    uint32_t off = 0, len = 0;
-    if (which == 0)      { off = f.tu_basename_off; len = f.tu_basename_len; }
-    else if (which == 1) { off = f.tu_modname_off;  len = f.tu_modname_len; }
-    else if (which == 2) { off = f.tu_modident_off; len = f.tu_modident_len; }
-    else if (which == 3) { off = f.tu_modfile_off;  len = f.tu_modfile_len; }
-    if (len > 0) out.puts(vfs.d_paths + off, len);
 }
 
 __device__ __forceinline__ bool pp_is_special_builtin_mut(const char* s, uint32_t ilen) {
@@ -2106,10 +2053,6 @@ __device__ __noinline__ void pp_expand_buffer(
                         (ilen == 17 && dev_streq_cstr(id, 17, "__GPUCC_MODSTEM__")) ||
                         (ilen == 17 && dev_streq_cstr(id, 17, "__GPUCC_MODFILE__")) ||
                         (ilen == 18 && dev_streq_cstr(id, 18, "__GPUCC_MODIDENT__")) ||
-                        (ilen == 20 && dev_streq_cstr(id, 20, "__GPUCC_TU_MODNAME__")) ||
-                        (ilen == 20 && dev_streq_cstr(id, 20, "__GPUCC_TU_MODFILE__")) ||
-                        (ilen == 21 && dev_streq_cstr(id, 21, "__GPUCC_TU_BASENAME__")) ||
-                        (ilen == 21 && dev_streq_cstr(id, 21, "__GPUCC_TU_MODIDENT__")) ||
                         (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) ||
                         (ilen == 13 && dev_streq_cstr(id, 13, "__has_include")) ||
                         (ilen == 18 && dev_streq_cstr(id, 18, "__has_include_next")) ||
@@ -2145,22 +2088,6 @@ __device__ __noinline__ void pp_expand_buffer(
                     pp_emit_tu_modfile(ctx, out);
                     i = j; continue;
                 }
-                if (ilen == 21 && dev_streq_cstr(id, 21, "__GPUCC_TU_BASENAME__")) {
-                    pp_emit_tu_manifest_field(ctx, out, 0);
-                    i = j; continue;
-                }
-                if (ilen == 20 && dev_streq_cstr(id, 20, "__GPUCC_TU_MODNAME__")) {
-                    pp_emit_tu_manifest_field(ctx, out, 1);
-                    i = j; continue;
-                }
-                if (ilen == 21 && dev_streq_cstr(id, 21, "__GPUCC_TU_MODIDENT__")) {
-                    pp_emit_tu_manifest_field(ctx, out, 2);
-                    i = j; continue;
-                }
-                if (ilen == 20 && dev_streq_cstr(id, 20, "__GPUCC_TU_MODFILE__")) {
-                    pp_emit_tu_manifest_field(ctx, out, 3);
-                    i = j; continue;
-                }
                 if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
                     ctx.used_dynamic_builtin = true;
                     ctx.used_noncacheable_builtin = true;
@@ -2194,11 +2121,8 @@ __device__ __noinline__ void pp_expand_buffer(
                     while (k < in_len && in[k] != ')' && in[k] != '\n') k++;
                     if (k < in_len && in[k] == ')') k++;
                     if (ctx.vfs && p_ptr && p_len > 0) {
-                        int32_t rfid = (ctx.st && ctx.st->root_file_id >= 0) ? ctx.st->root_file_id : -1;
-                        resolved = (vfs_resolve_include(*ctx.vfs, ctx.file_id, p_ptr, p_len, is_q, ilen == 18, rfid) >= 0);
+                        resolved = (vfs_resolve_include(*ctx.vfs, ctx.file_id, p_ptr, p_len, is_q, ilen == 18) >= 0);
                     }
-                    ctx.used_dynamic_builtin = true;
-                    ctx.used_noncacheable_builtin = true;
                 }
                 out.putc(resolved ? '1' : '0');
                 i = k; continue;
@@ -2852,22 +2776,6 @@ __device__ __noinline__ bool pp_emit_special_builtin_ni(
     }
     if (ilen == 17 && dev_streq_cstr(id, 17, "__GPUCC_MODFILE__")) {
         pp_emit_tu_modfile(ctx, out);
-        return true;
-    }
-    if (ilen == 21 && dev_streq_cstr(id, 21, "__GPUCC_TU_BASENAME__")) {
-        pp_emit_tu_manifest_field(ctx, out, 0);
-        return true;
-    }
-    if (ilen == 20 && dev_streq_cstr(id, 20, "__GPUCC_TU_MODNAME__")) {
-        pp_emit_tu_manifest_field(ctx, out, 1);
-        return true;
-    }
-    if (ilen == 21 && dev_streq_cstr(id, 21, "__GPUCC_TU_MODIDENT__")) {
-        pp_emit_tu_manifest_field(ctx, out, 2);
-        return true;
-    }
-    if (ilen == 20 && dev_streq_cstr(id, 20, "__GPUCC_TU_MODFILE__")) {
-        pp_emit_tu_manifest_field(ctx, out, 3);
         return true;
     }
     if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
@@ -6296,25 +6204,6 @@ __device__ __noinline__ void pp_strip_comments_and_splice(
     out_len = o;
 }
 
-__device__ __noinline__ int32_t pp_resolve_extra_inc_ni(
-    const GpuVfs& vfs, int32_t cur_fid, int32_t root_fid,
-    uint32_t arg_off, uint32_t arg_len, bool is_next)
-{
-    char cl[384]; uint32_t cln = 0;
-    pp_strip_comments_and_splice(vfs.d_data + arg_off, arg_len, cl, sizeof(cl), cln);
-    uint32_t k = 0; while (k < cln && (cl[k] == ' ' || cl[k] == '\t')) k++;
-    if (k < cln && (cl[k] == '"' || cl[k] == '<')) {
-        bool quoted = (cl[k] == '"');
-        char close = quoted ? '"' : '>';
-        uint32_t e = k + 1;
-        while (e < cln && cl[e] != close) e++;
-        if (e > k + 1 && e < cln) {
-            return vfs_resolve_include(vfs, cur_fid, cl + k + 1, e - (k + 1), quoted, is_next, root_fid);
-        }
-    }
-    return -1;
-}
-
 // ============================================================
 // Pass 0 Kernels (Run ONCE per invocation across entire VFS!)
 // ============================================================
@@ -6906,10 +6795,6 @@ __global__ void k_vfs_predecode_dirs(
             while (e < cln && cl[e] != close) e++;
             if (e > k + 1 && e < cln) {
                 d.resolved_fid = vfs_resolve_include(vfs, fid, cl + k + 1, e - (k + 1), quoted, is_next);
-                if (d.resolved_fid == -1) {
-                    d.arg_off = rest_s;
-                    d.arg_len = rlen;
-                }
             } else {
                 d.resolved_fid = -1;
             }
@@ -8238,12 +8123,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             uint64_t ti0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
             if (d_p1_prof) n_inc_vis++;
             int32_t target = dir.resolved_fid;
-            if (target == -1) {
-                if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
-                if (root_fid >= 0 && vfs.d_files[root_fid].extra_inc_count > 0u && dir.arg_len > 0u) {
-                    target = pp_resolve_extra_inc_ni(vfs, fr.file_id, root_fid, dir.arg_off, dir.arg_len, dk == DIR_INCLUDE_NEXT);
-                }
-            } else if (target == -2) {
+            if (target == -2) {
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
                 // Rare computed `#include MACRO`
                 const char* s = vfs.d_data + fr.data_off;
@@ -8270,7 +8150,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     char close = quoted ? '"' : '>';
                     uint32_t e = 1; while (e < inc_l && inc_s[e] != close) e++;
                     if (e > 1) {
-                        target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT, root_fid);
+                        target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT);
                         if (target < 0) {
                             char compact[256];
                             uint32_t clen = 0;
@@ -8281,7 +8161,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                 if (clen < 255) compact[clen++] = ch;
                             }
                             if (had_sp && clen > 0) {
-                                target = vfs_resolve_include(vfs, fr.file_id, compact, clen, quoted, dk == DIR_INCLUDE_NEXT, root_fid);
+                                target = vfs_resolve_include(vfs, fr.file_id, compact, clen, quoted, dk == DIR_INCLUDE_NEXT);
                             }
                         }
                     }
@@ -9289,7 +9169,7 @@ __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
         } else {
             return false;
         }
-        out_target = vfs_resolve_include(vfs, cur_fid, path, plen, quoted, is_next, st.root_file_id);
+        out_target = vfs_resolve_include(vfs, cur_fid, path, plen, quoted, is_next);
         if (out_target < 0) return false;
         return true;
     }
@@ -9309,7 +9189,7 @@ __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
                 while (bl > 0 && is_space_ch((unsigned char)b[bl - 1])) bl--;
                 if (bl >= 3u && ((b[0] == '"' && b[bl - 1] == '"') || (b[0] == '<' && b[bl - 1] == '>'))) {
                     bool quoted = (b[0] == '"');
-                    out_target = vfs_resolve_include(vfs, cur_fid, b + 1, bl - 2u, quoted, is_next, st.root_file_id);
+                    out_target = vfs_resolve_include(vfs, cur_fid, b + 1, bl - 2u, quoted, is_next);
                     return true;
                 }
                 if (dm.extra_flags & VMDX_SINGLE_IDENT) {
@@ -10194,12 +10074,7 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_pp_skeleton_fast(
                         uint64_t ti0 = d_p1_prof ? gpu_wall_clock64() : 0ULL;
                         if (d_p1_prof) n_inc_vis++;
                         int32_t target = dir.resolved_fid;
-                        if (target == -1) {
-                            if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
-                            if (root_fid >= 0 && vfs.d_files[root_fid].extra_inc_count > 0u && dir.arg_len > 0u) {
-                                target = pp_resolve_extra_inc_ni(vfs, fr.file_id, root_fid, dir.arg_off, dir.arg_len, dk == DIR_INCLUDE_NEXT);
-                            }
-                        } else if (target == -2) {
+                        if (target == -2) {
                             if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
                             if (!pp_try_resolve_computed_inc_fast(vfs, sh, lst, fr.file_id, dir, fr.data_off, fr.len, dk == DIR_INCLUDE_NEXT, target)) {
                                 // Rare complex computed `#include MACRO` -> cleanly abort TU to k_pp_skeleton slow path!
@@ -12464,8 +12339,6 @@ struct GpuPpCache {
     uint32_t hcache_deps_cap = 0;
     uint32_t hcache_buf_cap  = 0;
 
-    // Reusable Pass 0 temporary scratch buffers (avoid per-Pass0 cudaMalloc/cudaFree!)
-    PpDevBuf p0_vdfa, p0_vdfa_pre, p0_vnl, p0_vdcnt, p0_vdoff, p0_dir_keys, p0_owner_fid, p0_tmpl_fids, p0_reinc_tmpl;
     // Reusable per-wave buffers (0 per-wave cudaMalloc/cudaFree!)
     PpDevBuf all_hash, all_macros, all_bloom, all_once, all_counters, states;
     PpDevBuf skel_scr, raw_chunks, tu_ccnt, tu_coff, raw_flat_chunks, split_cnt, split_off, giant_rids, tu_ccnt_final, tu_coff_final, flat_chunks;
@@ -12504,9 +12377,6 @@ struct GpuPpCache {
         pch_hash.release(); pch_macros.release(); pch_bloom.release(); pch_once.release(); pch_states.release();
         hcache_state.release(); hcache_meta.release(); hcache_deps.release();
         hcache_buf.release(); hcache_bumps.release();
-        p0_vdfa.release(); p0_vdfa_pre.release(); p0_vnl.release(); p0_vdcnt.release();
-        p0_vdoff.release(); p0_dir_keys.release(); p0_owner_fid.release();
-        p0_tmpl_fids.release(); p0_reinc_tmpl.release();
         all_hash.release(); all_macros.release(); all_bloom.release(); all_once.release(); all_counters.release(); states.release();
         skel_scr.release(); raw_chunks.release(); tu_ccnt.release(); tu_coff.release();
         raw_flat_chunks.release(); split_cnt.release(); split_off.release(); giant_rids.release();
@@ -12556,13 +12426,15 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t vchunks = (vn + VFS_DFA_CHUNK - 1) / VFS_DFA_CHUNK;
     if (vchunks < 1) vchunks = 1;
 
+    uint64_t *d_vdfa = nullptr, *d_vdfa_pre = nullptr;
+    uint32_t *d_vnl = nullptr, *d_vdcnt = nullptr, *d_vdoff = nullptr;
     uint32_t *d_vnl_pre = C.chunk_nl.ensure<uint32_t>(vchunks + 1);
     uint8_t  *d_chunk_st = C.chunk_st.ensure<uint8_t>(vchunks + 1);
-    uint64_t *d_vdfa     = C.p0_vdfa.ensure<uint64_t>(vchunks);
-    uint64_t *d_vdfa_pre = C.p0_vdfa_pre.ensure<uint64_t>(vchunks);
-    uint32_t *d_vnl      = C.p0_vnl.ensure<uint32_t>(vchunks + 1);
-    uint32_t *d_vdcnt    = C.p0_vdcnt.ensure<uint32_t>(vchunks + 1);
-    uint32_t *d_vdoff    = C.p0_vdoff.ensure<uint32_t>(vchunks + 1);
+    CUDA_CHECK(cudaMalloc(&d_vdfa,     sizeof(uint64_t) * vchunks));
+    CUDA_CHECK(cudaMalloc(&d_vdfa_pre, sizeof(uint64_t) * vchunks));
+    CUDA_CHECK(cudaMalloc(&d_vnl,      sizeof(uint32_t) * (vchunks + 1)));
+    CUDA_CHECK(cudaMalloc(&d_vdcnt,    sizeof(uint32_t) * (vchunks + 1)));
+    CUDA_CHECK(cudaMalloc(&d_vdoff,    sizeof(uint32_t) * (vchunks + 1)));
     CUDA_CHECK(cudaMemset(d_vnl + vchunks, 0, sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_vdcnt + vchunks, 0, sizeof(uint32_t)));
 
@@ -12590,8 +12462,10 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t* d_fbase_nl = C.fbase_nl.ensure<uint32_t>(vfs.num_files + 1);
     uint8_t*  d_pure_g  = C.file_pure_guard.ensure<uint8_t>(vfs.num_files + 1);
 
-    uint32_t* d_dir_keys  = C.p0_dir_keys.ensure<uint32_t>(total_dirs + 1);
-    int32_t*  d_owner_fid = C.p0_owner_fid.ensure<int32_t>(total_dirs + 1);
+    uint32_t* d_dir_keys = nullptr;
+    int32_t*  d_owner_fid = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_dir_keys,  sizeof(uint32_t) * (total_dirs + 1)));
+    CUDA_CHECK(cudaMalloc(&d_owner_fid, sizeof(int32_t)  * (total_dirs + 1)));
     CUDA_CHECK(cudaMemset(d_owner_fid, 0xFF, sizeof(int32_t) * (total_dirs + 1)));
 
     k_vfs_dir_emit<<<vgrid, 256>>>(vfs.d_data, vn, d_vdfa_pre, d_vnl_pre, d_vdcnt, d_vdoff, vchunks, d_dirs, d_dir_keys);
@@ -12603,6 +12477,9 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             vfs.d_files, vfs.num_files, d_dir_keys, total_dirs, d_owner_fid);
     }
     if (tr0) cudaEventRecord(p0e[1]);
+
+    cudaFree(d_vdfa); cudaFree(d_vdfa_pre); cudaFree(d_vnl);
+    cudaFree(d_vdcnt); cudaFree(d_vdoff); cudaFree(d_dir_keys);
 
     // Build shared immutable VfsMacroDef pool + global Bloom filters!
     uint32_t max_defs   = total_dirs + 2048u;
@@ -12799,8 +12676,10 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     h_ts.root_file_id = -1;
     CUDA_CHECK(cudaMemcpy(d_tstate, &h_ts, sizeof(PpTuState), cudaMemcpyHostToDevice));
 
-    uint32_t* d_tmpl_fids  = C.p0_tmpl_fids.ensure<uint32_t>(once_words);
-    uint32_t* d_reinc_tmpl = C.p0_reinc_tmpl.ensure<uint32_t>(once_words);
+    uint32_t* d_tmpl_fids = nullptr;
+    uint32_t* d_reinc_tmpl = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tmpl_fids,  once_words * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_reinc_tmpl, once_words * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_tmpl_fids,  0, once_words * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_reinc_tmpl, 0, once_words * sizeof(uint32_t)));
 
@@ -12848,6 +12727,9 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             CUDA_CHECK(cudaMemcpy(&h_folded, d_cnts + 14, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         }
     }
+    cudaFree(d_owner_fid);
+    cudaFree(d_tmpl_fids);
+    cudaFree(d_reinc_tmpl);
 
     uint32_t tmpl_nc = 0;
     CUDA_CHECK(cudaMemcpy(&tmpl_nc, d_cnts + 4, sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -12998,11 +12880,7 @@ inline void run_gpu_preprocessor(
     const uint32_t sm_cnt            = (uint32_t)gpu_dev_info().sm_count;
     const uint32_t max_w2            = sm_cnt * 2u;
     const uint32_t max_w16           = sm_cnt * 16u;
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-    const uint32_t max_exp_w         = (gpu_dev_info().vram_bytes >= (14ULL << 30)) ? (sm_cnt * 11u) : ((sm_cnt * 8u < 512u) ? (sm_cnt * 8u) : 512u);
-#else
     const uint32_t max_exp_w         = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? max_w16 : ((sm_cnt * 8u < 512u) ? (sm_cnt * 8u) : 512u);
-#endif
     const uint32_t skel_workers      = (num_tus < max_w2) ? num_tus : max_w2;
     const uint32_t skel_scratch_sz   = 98304u;
 
@@ -13075,72 +12953,58 @@ inline void run_gpu_preprocessor(
     uint32_t* d_fb_tus = C.fb_tus.ensure<uint32_t>(num_tus + 1);
 
     // Pass 1: Lean ~30KB SASS k_pp_skeleton_fast (32-lane warp-parallel p1hdr replay) + exact fallback for rare TUs!
-    // For synthetic PCHs (`save_as_pchs == true`), skip k_pp_skeleton_fast because first-pass #if evaluation
-    // populates iffb/p1h directly inside k_pp_skeleton without a redundant template re-clone + second pass.
     uint32_t* d_p1_prof = nullptr;
+    uint32_t* d_fb_diag = nullptr;
     if (tr) {
         CUDA_CHECK(cudaMalloc(&d_p1_prof, 16 * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset(d_p1_prof, 0, 16 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_fb_diag, 4 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_fb_diag, 0, 4 * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset((uint32_t*)C.p1_hdr_bumps.ptr + 2, 0, 2 * sizeof(uint32_t)));
     }
-    if (save_as_pchs) {
-        k_pp_skeleton<<<skel_workers, 32>>>(
-            vfs, sh, d_tus, num_tus, d_cnts + 17, d_states, d_skel_scr, skel_scratch_sz,
-            (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
-            (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
-            (const uint8_t*)C.file_pure_guard.ptr,
-            d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, nullptr,
-            d_p1_prof, p1h, once_words, iffb, nullptr);
-    } else {
-        uint32_t* d_fb_diag = nullptr;
-        if (tr) {
-            CUDA_CHECK(cudaMalloc(&d_fb_diag, 4 * sizeof(uint32_t)));
-            CUDA_CHECK(cudaMemset(d_fb_diag, 0, 4 * sizeof(uint32_t)));
+    // d_cnts[5]=next_tu_fast, d_cnts[16]=num_fb, d_cnts[17]=next_tu_slow
+    k_pp_skeleton_fast<<<skel_workers, 32>>>(
+        vfs, sh, d_tus, num_tus, d_cnts + 5, d_states, d_skel_scr, skel_scratch_sz,
+        (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
+        (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
+        (const uint8_t*)C.file_pure_guard.ptr,
+        d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
+        d_p1_prof, p1h, iffb, once_words, d_fb_tus, d_cnts + 16, d_fb_diag);
+    uint32_t h_num_fb = 0;
+    CUDA_CHECK(cudaMemcpy(&h_num_fb, d_cnts + 16, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (tr && d_fb_diag) {
+        if (h_num_fb > 0) {
+            uint32_t fd[4] = {};
+            CUDA_CHECK(cudaMemcpy(fd, d_fb_diag, sizeof(fd), cudaMemcpyDeviceToHost));
+            char dtxt[96] = "";
+            if (fd[2] < C.total_dirs) {
+                VfsDirEntry de{};
+                CUDA_CHECK(cudaMemcpy(&de, (const VfsDirEntry*)C.dirs.ptr + fd[2], sizeof(de), cudaMemcpyDeviceToHost));
+                uint32_t dl = (de.global_end > de.global_start) ? (de.global_end - de.global_start) : 0;
+                if (dl > 95) dl = 95;
+                if (de.global_start + dl <= vfs.data_size) {
+                    CUDA_CHECK(cudaMemcpy(dtxt, vfs.d_data + de.global_start, dl, cudaMemcpyDeviceToHost));
+                    for (uint32_t q = 0; q < dl; q++) if (dtxt[q] == '\n' || dtxt[q] == '\r') dtxt[q] = ' ';
+                    dtxt[dl] = '\0';
+                }
+            }
+            fprintf(stderr, "[TRACE-PP-P1-FB] h_num_fb=%u/%u first(fid=%u reason=%u dir=%u iffb_st=%u txt=\"%s\")\n",
+                    h_num_fb, num_tus, fd[0], fd[1], fd[2], fd[3], dtxt);
         }
-        // d_cnts[5]=next_tu_fast, d_cnts[16]=num_fb, d_cnts[17]=next_tu_slow
-        k_pp_skeleton_fast<<<skel_workers, 32>>>(
-            vfs, sh, d_tus, num_tus, d_cnts + 5, d_states, d_skel_scr, skel_scratch_sz,
+        cudaFree(d_fb_diag);
+    }
+    if (h_num_fb > 0) {
+        k_pp_clone_template<<<h_num_fb, 256>>>(
+            (const PpTuState*)C.tmpl_state.ptr, d_pch_st, d_pch_st ? d_tu_pch_id : nullptr,
+            d_states, h_num_fb, once_words, d_fb_tus);
+        uint32_t fb_workers = (h_num_fb < max_w2) ? h_num_fb : max_w2;
+        k_pp_skeleton<<<fb_workers, 32>>>(
+            vfs, sh, d_tus, h_num_fb, d_cnts + 17, d_states, d_skel_scr, skel_scratch_sz,
             (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
             (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
             (const uint8_t*)C.file_pure_guard.ptr,
             d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
-            d_p1_prof, p1h, iffb, once_words, d_fb_tus, d_cnts + 16, d_fb_diag);
-        uint32_t h_num_fb = 0;
-        CUDA_CHECK(cudaMemcpy(&h_num_fb, d_cnts + 16, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        if (tr && d_fb_diag) {
-            if (h_num_fb > 0) {
-                uint32_t fd[4] = {};
-                CUDA_CHECK(cudaMemcpy(fd, d_fb_diag, sizeof(fd), cudaMemcpyDeviceToHost));
-                char dtxt[96] = "";
-                if (fd[2] < C.total_dirs) {
-                    VfsDirEntry de{};
-                    CUDA_CHECK(cudaMemcpy(&de, (const VfsDirEntry*)C.dirs.ptr + fd[2], sizeof(de), cudaMemcpyDeviceToHost));
-                    uint32_t dl = (de.global_end > de.global_start) ? (de.global_end - de.global_start) : 0;
-                    if (dl > 95) dl = 95;
-                    if (de.global_start + dl <= vfs.data_size) {
-                        CUDA_CHECK(cudaMemcpy(dtxt, vfs.d_data + de.global_start, dl, cudaMemcpyDeviceToHost));
-                        for (uint32_t q = 0; q < dl; q++) if (dtxt[q] == '\n' || dtxt[q] == '\r') dtxt[q] = ' ';
-                        dtxt[dl] = '\0';
-                    }
-                }
-                fprintf(stderr, "[TRACE-PP-P1-FB] h_num_fb=%u/%u first(fid=%u reason=%u dir=%u iffb_st=%u txt=\"%s\")\n",
-                        h_num_fb, num_tus, fd[0], fd[1], fd[2], fd[3], dtxt);
-            }
-            cudaFree(d_fb_diag);
-        }
-        if (h_num_fb > 0) {
-            k_pp_clone_template<<<h_num_fb, 256>>>(
-                (const PpTuState*)C.tmpl_state.ptr, d_pch_st, d_pch_st ? d_tu_pch_id : nullptr,
-                d_states, h_num_fb, once_words, d_fb_tus);
-            uint32_t fb_workers = (h_num_fb < max_w2) ? h_num_fb : max_w2;
-            k_pp_skeleton<<<fb_workers, 32>>>(
-                vfs, sh, d_tus, h_num_fb, d_cnts + 17, d_states, d_skel_scr, skel_scratch_sz,
-                (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
-                (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
-                (const uint8_t*)C.file_pure_guard.ptr,
-                d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
-                d_p1_prof, p1h, once_words, iffb, d_fb_tus);
-        }
+            d_p1_prof, p1h, once_words, iffb, d_fb_tus);
     }
     if (save_as_pchs && num_tus > 0) {
         // Persist post-skeleton PCH macro & pragma_once states in VRAM for all subsequent waves!

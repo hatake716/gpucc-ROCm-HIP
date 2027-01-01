@@ -3406,8 +3406,6 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_par_plan_splits(
     __shared__ uint32_t s_if_cs[1024];
     __shared__ uint32_t s_if_ce[1024];
     __shared__ uint8_t  s_fl[1024]; // bit0=maybe_decl, bit1=has_term, bit2=starts_with_label
-    __shared__ uint32_t c_starts[PAR_MAX_CHUNKS_PER_FUNC];
-    __shared__ uint32_t c_ends[PAR_MAX_CHUNKS_PER_FUNC];
 
     uint32_t slot = blockIdx.x;
     if (slot >= cand_n || threadIdx.x != 0) return;
@@ -3462,6 +3460,8 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_par_plan_splits(
     uint32_t split_lb = bs, split_rb = be;
     uint32_t seq_s = 0, seq_e = 0;
     uint32_t num_chunks = 0;
+    uint32_t c_starts[PAR_MAX_CHUNKS_PER_FUNC];
+    uint32_t c_ends[PAR_MAX_CHUNKS_PER_FUNC];
 
     auto partition_items = [&](const uint32_t* cs, const uint32_t* ce, uint32_t n_items, uint32_t total_span) -> uint32_t {
         if (n_items < 2u || total_span < par_min_region) return 0u;
@@ -3838,11 +3838,10 @@ __global__ GPUCC_LAUNCH_BOUNDS(32, 1) void k_par_plan_splits(
         cr.chunk_idx  = c;
         cr.tok_start  = c_starts[c];
         cr.tok_end    = c_ends[c];
-        cr.ir_off       = 0;
-        cr.ir_len       = 0;
-        cr.abort_flag   = 0;
-        cr.abort_reason = 0;
-        cr.err_code     = 0;
+        cr.ir_off     = 0;
+        cr.ir_len     = 0;
+        cr.abort_flag = 0;
+        cr.err_code   = 0;
     }
     d_job_par_id[jid] = pfid;
 }
@@ -4647,13 +4646,12 @@ __global__ GPUCC_LAUNCH_BOUNDS(64, 10) void k_arch_d_parse_to_ir(
         if (d_trace) local_prof = {};
         const FuncJob& fj = d_jobs[pd.jid];
         uint32_t c_tlen = (cr.tok_end > cr.tok_start) ? (cr.tok_end - cr.tok_start) : 1u;
-        uint32_t est_ir = c_tlen * 12u + 2048u;
+        uint32_t est_ir = c_tlen * 6u + 1536u;
         if (est_ir > 256 * 1024u) est_ir = 256 * 1024u;
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
         if (ir_off + est_ir > ir_arena_cap) {
-            cr.abort_flag   = 1u;
-            cr.abort_reason = 15u;
-            cr.err_code     = -99;
+            cr.abort_flag = 1u;
+            cr.err_code   = -99;
             return;
         }
         cr.ir_off = ir_off;
@@ -4882,10 +4880,6 @@ struct PostIrStaticSpan {
     uint8_t  pad[3];
 };
 
-__device__ __forceinline__ bool post_ir_is_id_ch(unsigned char c) {
-    return ((uint32_t)((c | 32u) - 'a') <= 25u) || ((uint32_t)(c - '0') <= 9u) || c == '_' || c == '$';
-}
-
 __device__ __noinline__ bool post_ir_top_asms_mention(
     const TuEnv& env, const char* __restrict__ d_src, uint32_t sid)
 {
@@ -4902,6 +4896,9 @@ __device__ __noinline__ bool post_ir_top_asms_mention(
         nl = sym.name_len;
     }
     if (!nm || nl == 0u) return false;
+    auto is_id_ch = [](unsigned char c) -> bool {
+        return ((uint32_t)((c | 32u) - 'a') <= 25u) || ((uint32_t)(c - '0') <= 9u) || c == '_' || c == '$';
+    };
     for (uint32_t a = 0u; a < env.num_top_asms && a < 64u; a++) {
         uint32_t aoff = env.top_asm_offs[a];
         uint32_t alen = env.top_asm_lens[a];
@@ -4909,8 +4906,8 @@ __device__ __noinline__ bool post_ir_top_asms_mention(
         const char* txt = env.asm_text + aoff;
         for (uint32_t p = 0u; p + nl <= alen; p++) {
             if (txt[p] != nm[0]) continue;
-            if (p > 0u && post_ir_is_id_ch((unsigned char)txt[p - 1u])) continue;
-            if (p + nl < alen && post_ir_is_id_ch((unsigned char)txt[p + nl])) continue;
+            if (p > 0u && is_id_ch((unsigned char)txt[p - 1u])) continue;
+            if (p + nl < alen && is_id_ch((unsigned char)txt[p + nl])) continue;
             bool eq = true;
             for (uint32_t q = 1u; q < nl; q++) {
                 if (txt[p + q] != nm[q]) { eq = false; break; }
@@ -4941,100 +4938,8 @@ __global__ void k_post_ir_seed(
     __shared__ PostIrStaticSpan s_svars[512];
     __shared__ uint32_t s_n_svars;
     __shared__ uint32_t s_svars_ovf;
-    __shared__ uint64_t s_asm_hashes[4096];
-    __shared__ uint32_t s_asm_hash_ovf;
-    if (tid == 0u) { s_n_svars = 0u; s_svars_ovf = 0u; s_asm_hash_ovf = 0u; }
-    const bool has_top_asms = (env.num_top_asms > 0u);
-    const bool all_asms_mention = has_top_asms && (!env.asm_text || env.num_top_asms > 64u);
-    if (has_top_asms && !all_asms_mention) {
-        for (uint32_t i = tid; i < 4096u; i += blockDim.x) s_asm_hashes[i] = 0ULL;
-    }
+    if (tid == 0u) { s_n_svars = 0u; s_svars_ovf = 0u; }
     __syncthreads();
-
-    if (has_top_asms && !all_asms_mention) {
-        for (uint32_t a = 0u; a < env.num_top_asms && a < 64u; a++) {
-            uint32_t aoff = env.top_asm_offs[a];
-            uint32_t alen = env.top_asm_lens[a];
-            if (aoff + alen > env.asm_text_cap || alen == 0u) continue;
-            const char* txt = env.asm_text + aoff;
-            uint32_t chunk = (alen + blockDim.x - 1u) / blockDim.x;
-            uint32_t lo = tid * chunk;
-            uint32_t hi = lo + chunk;
-            if (hi > alen) hi = alen;
-            if (lo < hi && *(const volatile uint32_t*)&s_asm_hash_ovf == 0u) {
-                uint32_t p = lo;
-                if (p > 0u && post_ir_is_id_ch((unsigned char)txt[p - 1u])) {
-                    while (p < hi && post_ir_is_id_ch((unsigned char)txt[p])) p++;
-                }
-                while (p < hi) {
-                    while (p < hi && !post_ir_is_id_ch((unsigned char)txt[p])) p++;
-                    if (p >= hi) break;
-                    uint64_t h = 14695981039346656037ULL;
-                    uint32_t e = p;
-                    while (e < alen) {
-                        unsigned char c = (unsigned char)txt[e];
-                        if (!post_ir_is_id_ch(c)) break;
-                        h ^= (uint64_t)c;
-                        h *= 1099511628211ULL;
-                        e++;
-                    }
-                    if (h == 0ULL) h = 1ULL;
-                    uint32_t base = (uint32_t)(h ^ (h >> 32)) & 4095u;
-                    bool ins = false;
-                    for (uint32_t step = 0u; step < 128u; step++) {
-                        uint32_t slot = (base + step) & 4095u;
-                        uint64_t cur = *(const volatile uint64_t*)&s_asm_hashes[slot];
-                        if (cur == h) { ins = true; break; }
-                        if (cur == 0ULL) {
-                            unsigned long long prev = atomicCAS((unsigned long long*)&s_asm_hashes[slot], 0ULL, (unsigned long long)h);
-                            if (prev == 0ULL || prev == (unsigned long long)h) { ins = true; break; }
-                        }
-                    }
-                    if (!ins) { s_asm_hash_ovf = 1u; break; }
-                    p = e;
-                }
-            }
-        }
-        __syncthreads();
-    }
-    const bool effective_all_mention = all_asms_mention || (has_top_asms && s_asm_hash_ovf != 0u);
-
-    auto sym_mentioned_in_top_asms = [&](uint32_t sid) -> bool {
-        if (!has_top_asms) return false;
-        if (effective_all_mention) return true;
-        const SymRec& sym = env.syms[sid];
-        uint64_t h = 0ULL;
-        if (sym.asm_name_len > 0u) {
-            const char* nm = tu_str_ptr(env, d_src, sym.asm_name_off);
-            uint32_t nl = sym.asm_name_len;
-            if (!nm || nl == 0u) return false;
-            h = 14695981039346656037ULL;
-            for (uint32_t q = 0u; q < nl; q++) {
-                unsigned char c = (unsigned char)nm[q];
-                if (!post_ir_is_id_ch(c)) {
-                    return post_ir_top_asms_mention(env, d_src, sid);
-                }
-                h ^= (uint64_t)c;
-                h *= 1099511628211ULL;
-            }
-            if (h == 0ULL) h = 1ULL;
-        } else {
-            if (sym.name_len == 0u) return false;
-            h = sym.name_hash;
-            if (h == 0ULL) {
-                const char* nm = tu_str_ptr(env, d_src, sym.name_off);
-                if (!nm) return false;
-                h = fnv1a_hash(nm, sym.name_len);
-            }
-        }
-        uint32_t base = (uint32_t)(h ^ (h >> 32)) & 4095u;
-        for (uint32_t step = 0u; step < 128u; step++) {
-            uint64_t cur = s_asm_hashes[(base + step) & 4095u];
-            if (cur == h) return true;
-            if (cur == 0ULL) return false;
-        }
-        return false;
-    };
 
     uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
     if (env.num_data_relocs > 0u) {
@@ -5042,7 +4947,7 @@ __global__ void k_post_ir_seed(
             const SymRec& sym = env.syms[s];
             if (sym.kind == SYM_VAR && sym.is_defined) {
                 if (sym.linkage != LINK_STATIC || sym.section >= SEC_FIRST_CUSTOM ||
-                    (sym.is_referenced & 18u) != 0u || sym_mentioned_in_top_asms(s)) {
+                    (sym.is_referenced & 18u) != 0u || post_ir_top_asms_mention(env, d_src, s)) {
                     atomicOr((uint32_t*)&env.syms[s].is_referenced, 4u);
                 } else if (sym.section == SEC_DATA || sym.section == SEC_RODATA) {
                     uint32_t tid_t = sym.type_id;
@@ -5096,8 +5001,8 @@ __global__ void k_post_ir_seed(
     for (uint32_t i = tid; i < fc; i += blockDim.x) {
         FuncJob& fj = d_jobs[fs + i];
         bool is_root = ((fj.func_flags & 32u) != 0) ||
-                       (has_top_asms && !(fj.func_flags & 1u) && fj.sym_id < nsyms &&
-                        sym_mentioned_in_top_asms(fj.sym_id)) ||
+                       (env.num_top_asms > 0 && !(fj.func_flags & 1u) && fj.sym_id < nsyms &&
+                        post_ir_top_asms_mention(env, d_src, fj.sym_id)) ||
                        (fj.sym_id < nsyms && (env.syms[fj.sym_id].linkage != LINK_STATIC || (env.syms[fj.sym_id].is_referenced & 6u) != 0));
         if (is_root) fj.func_flags |= 4u;
     }
@@ -6261,27 +6166,6 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaEventElapsedTime(&m3i, de_3f, de_3i));
         fprintf(stderr, "[TRACE] Decl done (%.2fms [cl=%.2f pre=%.2f(g=%u) 3A=%.2f 3Bs=%.2f(n=%u f=%.2f s=%.2f(%u) lay=%.2f(p=%u,r0=%u)) 3Bf=LAZY(raw=%u) 3Bi=%.2f(n=%u)] funcs=%u slow_decl=%uKclk@tu=%u(%u toks,scan=%uK,brk=%u,d=%u))\n",
                 fms, mcl, mpre, n_giant, m3a, m3s, h_n_str_pre, m3sf, m3ss, h_n_slow_str, m3sl, layout_passes, layout_p0_rem, h_n_def_pre, m3i, h_ni_pre, total_funcs, dt[0], dt[1], dt[2], dt[3], dt[4], dt[5]);
-        if (dt[1] < num_tus) {
-            TuDesc slow_td{};
-            CUDA_CHECK(cudaMemcpy(&slow_td, d_tus + dt[1], sizeof(TuDesc), cudaMemcpyDeviceToHost));
-            int32_t gidx = -1;
-            for (uint32_t g = 0u; g < n_giant; g++) {
-                if (h_giant_tus[g] == dt[1]) { gidx = (int32_t)g; break; }
-            }
-            uint32_t psum = 0u, pmax = 0u, nfull = 0u;
-            if (gidx >= 0 && d_pre_cnts) {
-                uint32_t pc[GIANT_W] = {};
-                CUDA_CHECK(cudaMemcpy(pc, d_pre_cnts + (size_t)gidx * GIANT_W, sizeof(uint32_t) * GIANT_W, cudaMemcpyDeviceToHost));
-                for (uint32_t w = 0u; w < GIANT_W; w++) {
-                    psum += pc[w];
-                    if (pc[w] > pmax) pmax = pc[w];
-                    if (pc[w] >= MAX_PRE_PER_CHUNK) nfull++;
-                }
-            }
-            fprintf(stderr, "  [TRACE-DECL-SLOW] tu=%u vfid=%d toks=%u+%u n_giant=%u/%u gidx=%d pre_sum=%u pre_max=%u pre_full=%u\n",
-                    dt[1], slow_td.vfs_file_id, slow_td.tok_start, slow_td.tok_count,
-                    n_giant, (uint32_t)MAX_GIANT_TUS, gidx, psum, pmax, nfull);
-        }
         if (h_ni_pre > 0u && it[0] > 0u) {
             char iname[96] = "-";
             if (it[1] < num_tus && it[2] < MAX_SYMS_TU) {
@@ -6685,16 +6569,9 @@ void gpu_run_backend_arch_d(
     ParseTraceRec* d_ptr = tr ? P.parse_trace.ensure<ParseTraceRec>(1) : nullptr;
     if (tr) CUDA_CHECK(cudaMemsetAsync(d_ptr, 0, sizeof(ParseTraceRec)));
     cudaEvent_t pe_plan = nullptr, pe_skel = nullptr, pe_main = nullptr, pe_st = nullptr;
-    cudaEvent_t st_e1 = nullptr, st_e2 = nullptr, st_e3 = nullptr, st_e4 = nullptr;
-    cudaEvent_t pr_e1 = nullptr, pr_e2 = nullptr;
-    int pr_iters = 0;
-    uint32_t tr_n_fb = 0, tr_n_icf_fb = 0, tr_n_def_s = 0;
     if (tr) {
         CUDA_CHECK(cudaEventCreate(&pe_plan)); CUDA_CHECK(cudaEventCreate(&pe_skel));
         CUDA_CHECK(cudaEventCreate(&pe_main)); CUDA_CHECK(cudaEventCreate(&pe_st));
-        CUDA_CHECK(cudaEventCreate(&st_e1)); CUDA_CHECK(cudaEventCreate(&st_e2));
-        CUDA_CHECK(cudaEventCreate(&st_e3)); CUDA_CHECK(cudaEventCreate(&st_e4));
-        CUDA_CHECK(cudaEventCreate(&pr_e1)); CUDA_CHECK(cudaEventCreate(&pr_e2));
     }
     uint32_t h_par_ctrl[10] = {};
     uint32_t h_icf_stats[4] = {};
@@ -6854,20 +6731,15 @@ void gpu_run_backend_arch_d(
             k_par_stitch<<<n_par_funcs, 128>>>(
                 ts.d_src, d_envs, d_jobs, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta,
                 d_par_funcs, n_par_funcs, d_par_chunks, d_par_fallback, d_par_ctrl + 6);
-            if (tr) CUDA_CHECK(cudaEventRecord(st_e1));
             CUDA_CHECK(cudaMemcpy(&h_par_ctrl[6], d_par_ctrl + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             uint32_t n_fb = (h_par_ctrl[6] < PAR_MAX_FUNCS) ? h_par_ctrl[6] : PAR_MAX_FUNCS;
-            tr_n_fb = n_fb;
             if (n_fb > 0) {
                 CUDA_CHECK(cudaMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
                 uint32_t fb_blks = ((n_fb + 1u) >> 1 < main_blocks) ? ((n_fb + 1u) >> 1) : main_blocks;
                 if (fb_blks < 1u) fb_blks = 1u;
                 launch_parse(fb_blks, 64u, 2u, d_par_fallback, n_fb);
             }
-        } else if (tr) {
-            CUDA_CHECK(cudaEventRecord(st_e1));
         }
-        if (tr) CUDA_CHECK(cudaEventRecord(st_e2));
 
         auto compact_and_retry_ir = [&](bool refresh_icf_dups) {
             if (total_funcs == 0u) return;
@@ -6929,7 +6801,6 @@ void gpu_run_backend_arch_d(
         };
 
         compact_and_retry_ir(false);
-        if (tr) CUDA_CHECK(cudaEventRecord(st_e3));
 
         // 5b. Cross-TU GPU ICF Verification & Rare Fallback (ONLY for canonicals with rodata/asm/mismatched linkage!)
         if (enable_icf) {
@@ -6940,7 +6811,6 @@ void gpu_run_backend_arch_d(
                 d_icf_canon, d_icf_ok, d_icf_fb, d_icf_stats + 2u, total_funcs);
             CUDA_CHECK(cudaMemcpy(h_icf_stats, d_icf_stats, sizeof(uint32_t) * 3u, cudaMemcpyDeviceToHost));
             uint32_t n_icf_fb = h_icf_stats[2];
-            tr_n_icf_fb = n_icf_fb;
             if (n_icf_fb > 0u) {
                 CUDA_CHECK(cudaMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
                 uint32_t fb_blks = ((n_icf_fb + 1u) >> 1 < main_blocks) ? ((n_icf_fb + 1u) >> 1) : main_blocks;
@@ -6949,13 +6819,11 @@ void gpu_run_backend_arch_d(
             }
             compact_and_retry_ir(true);
         }
-        if (tr) CUDA_CHECK(cudaEventRecord(st_e4));
         // 5c. 256-Thread-Per-Array Parallel Deferred Local Static Array Initializer (xbmdec/xpmdec/etc.)!
         {
             uint32_t h_def_static = 0u;
             CUDA_CHECK(cudaMemcpy(&h_def_static, d_par_ctrl + 9, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             uint32_t n_def_s = (h_def_static < DEF_STATIC_CAP) ? h_def_static : DEF_STATIC_CAP;
-            tr_n_def_s = n_def_s;
             if (n_def_s > 0u) {
                 k_par_local_static_init<<<n_def_s, 256>>>(ts, pch_ts, d_envs, d_def_static, n_def_s);
             }
@@ -6964,10 +6832,8 @@ void gpu_run_backend_arch_d(
 
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
         k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus);
-        if (tr) CUDA_CHECK(cudaEventRecord(pr_e1));
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
         for (int iter = 0; iter < 64; iter++) {
-            pr_iters++;
             k_post_ir_scan<<<warp_blocks, 128>>>(
                 ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
                 enable_icf ? d_icf_canon : nullptr, enable_icf ? d_icf_ok : nullptr, total_funcs);
@@ -6978,7 +6844,6 @@ void gpu_run_backend_arch_d(
             CUDA_CHECK(cudaMemcpy(&h_chg, d_par_ctrl + 8, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             if (!h_chg) break;
         }
-        if (tr) CUDA_CHECK(cudaEventRecord(pr_e2));
         if (enable_icf) {
             k_icf_mark_keep<<<icf_blocks, 256>>>(d_jobs, d_icf_canon, total_funcs);
         }
@@ -7002,27 +6867,15 @@ void gpu_run_backend_arch_d(
     prof.gpu_func_parse_ir_ms = fms;
     if (tr) {
         float mp = 0, ms = 0, mm = 0, mst = 0, mpr = 0;
-        float mst_st = 0, mst_fb = 0, mst_cmp = 0, mst_icf = 0, mst_si = 0;
-        float mpr_sd = 0, mpr_lp = 0, mpr_fn = 0;
         if (total_funcs > 0) {
             CUDA_CHECK(cudaEventElapsedTime(&ms, P.ev0, pe_skel));      // ICF + Lean
             CUDA_CHECK(cudaEventElapsedTime(&mp, pe_skel, pe_plan));    // Match + Plan
             CUDA_CHECK(cudaEventElapsedTime(&mm, pe_plan, pe_main));    // Fused Main
             CUDA_CHECK(cudaEventElapsedTime(&mst, pe_main, pe_st));     // Stitch + ICF verify
             CUDA_CHECK(cudaEventElapsedTime(&mpr, pe_st, P.ev1));       // Post-IR prune
-            CUDA_CHECK(cudaEventElapsedTime(&mst_st,  pe_main, st_e1));
-            CUDA_CHECK(cudaEventElapsedTime(&mst_fb,  st_e1, st_e2));
-            CUDA_CHECK(cudaEventElapsedTime(&mst_cmp, st_e2, st_e3));
-            CUDA_CHECK(cudaEventElapsedTime(&mst_icf, st_e3, st_e4));
-            CUDA_CHECK(cudaEventElapsedTime(&mst_si,  st_e4, pe_st));
-            CUDA_CHECK(cudaEventElapsedTime(&mpr_sd,  pe_st, pr_e1));
-            CUDA_CHECK(cudaEventElapsedTime(&mpr_lp,  pr_e1, pr_e2));
-            CUDA_CHECK(cudaEventElapsedTime(&mpr_fn,  pr_e2, P.ev1));
         }
         cudaEventDestroy(pe_plan); cudaEventDestroy(pe_skel);
         cudaEventDestroy(pe_main); cudaEventDestroy(pe_st);
-        cudaEventDestroy(st_e1); cudaEventDestroy(st_e2); cudaEventDestroy(st_e3); cudaEventDestroy(st_e4);
-        cudaEventDestroy(pr_e1); cudaEventDestroy(pr_e2);
         ParseTraceRec pt{};
         CUDA_CHECK(cudaMemcpy(&pt, d_ptr, sizeof(ParseTraceRec), cudaMemcpyDeviceToHost));
         char fnm[96] = "?";
@@ -7044,10 +6897,8 @@ void gpu_run_backend_arch_d(
         } else {
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_blks, k_arch_d_parse_to_ir<true, true>, 64, 0);
         }
-        fprintf(stderr, "[TRACE] ParseIR done (%.2fms [plan=%.2f skel=%.2f main=%.2f st=%.2f(st=%.2f,fb=%.2f/%u,cmp=%.2f,icf=%.2f/%u,si=%.2f/%u) pr=%.2f(sd=%.2f,lp=%.2f/%dit,fn=%.2f)] par=%u(sw=%u,if=%u,seq=%u) ch=%u fb=%u c99=%u occ=%d slow_fn=%uKclk@tu=%u:%s(%u toks -> %u ir))\n",
-                fms, mp, ms, mm, mst, mst_st, mst_fb, tr_n_fb, mst_cmp, mst_icf, tr_n_icf_fb, mst_si, tr_n_def_s,
-                mpr, mpr_sd, mpr_lp, pr_iters, mpr_fn,
-                h_par_ctrl[0], h_par_ctrl[2], h_par_ctrl[3], h_par_ctrl[4],
+        fprintf(stderr, "[TRACE] ParseIR done (%.2fms [plan=%.2f skel=%.2f main=%.2f st=%.2f pr=%.2f] par=%u(sw=%u,if=%u,seq=%u) ch=%u fb=%u c99=%u occ=%d slow_fn=%uKclk@tu=%u:%s(%u toks -> %u ir))\n",
+                fms, mp, ms, mm, mst, mpr, h_par_ctrl[0], h_par_ctrl[2], h_par_ctrl[3], h_par_ctrl[4],
                 h_par_ctrl[1], h_par_ctrl[6], (((compile_flags & CF_KERNEL_MODEL) == 0 && h_par_ctrl[5] == 0) ? 1u : 0u),
                 occ_blks, pt.max_kclk, pt.tu_id, fnm, pt.tok_len, pt.ir_len);
         fprintf(stderr, "  [PROF-PARSE] const=%lluK(%u) inval=%lluK(%u,%utoks) inl=%lluK(i1=%u,i4=%u,%utoks) asm=%lluK(%u) rw=%lluK(%u) sym=%lluK(%u) typep=%lluK(%u)\n",

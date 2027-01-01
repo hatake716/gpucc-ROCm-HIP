@@ -21,7 +21,7 @@ build/gpucc-client: src/gpucc_client.c | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
 build/frontend.o: src/frontend.cu src/common.cuh src/gpu_compat.cuh src/compiler_api.hpp src/gpu_preprocess.cuh src/gpu_lexer.cuh src/gpu_struct_index.cuh | build
-	$(HIPCC) -O3 $(HIP_COMMON_FLAGS) -c $< -o $@
+	$(HIPCC) -O1 $(HIP_COMMON_FLAGS) -c $< -o $@
 
 build/arch_abc.o: src/arch_abc.cu src/common.cuh src/gpu_compat.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_elf.cuh | build
 	$(HIPCC) -O2 $(HIP_COMMON_FLAGS) -c $< -o $@
@@ -76,8 +76,6 @@ test: all
 	@echo "==> Running hardening flags regression suite..."
 	./build/gpucc -DHARDENING_KM_ONLY -mcmodel=kernel -fno-PIE -fcf-protection=branch -mindirect-branch=thunk-extern -mfunction-return=thunk-extern -mharden-sls=all -fstack-protector-strong -mstack-protector-guard=tls -mstack-protector-guard-reg=gs -mstack-protector-guard-symbol=__ref_stack_chk_guard -c tests/hardening_test.c -o build/test_hardening_km.o
 	./build/gpucc -fstack-protector-strong -fcf-protection=branch -mharden-sls=all tests/hardening_test.c -o build/test_hardening_rt && ./build/test_hardening_rt
-	@echo "==> Running --tu-manifest & extra -I suite..."
-	bash tests/test_tu_manifest.sh
 	@echo "==> All test suites passed!"
 
 clean:

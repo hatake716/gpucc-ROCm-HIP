@@ -152,6 +152,9 @@ struct FuncScratch {
     uint32_t          scope_label_base[FC_MAX_SCOPES];
     uint32_t          scope_llabel_base[FC_MAX_SCOPES];
     uint16_t          const_local_list[64];
+    uint64_t          local_mutated[FC_MAX_LOCALS / 64];
+    uint64_t          local_assigned[FC_MAX_LOCALS / 64];
+    uint64_t          local_addr_taken[FC_MAX_LOCALS / 64];
     uint32_t          if_jmp_sp;
     uint32_t          memo_epoch;
     uint32_t          cache_epoch;
@@ -297,6 +300,9 @@ struct ParFuncDesc {
     uint32_t          snap_scope_base[FC_MAX_SCOPES];
     uint32_t          snap_ltypedef_base[FC_MAX_SCOPES];
     uint16_t          snap_const_local_list[64];
+    uint64_t          snap_local_mutated[FC_MAX_LOCALS / 64];
+    uint64_t          snap_local_assigned[FC_MAX_LOCALS / 64];
+    uint64_t          snap_local_addr_taken[FC_MAX_LOCALS / 64];
     LabelRec          skel_labels[FC_MAX_LABELS];
     GotoPatch         skel_gotos[FC_MAX_GOTOS];
 };
@@ -370,6 +376,7 @@ struct FuncCompilerT {
     int64_t      neq_const_val;
     int64_t      sw_excl_val;
     bool         in_if_merge;
+    int          in_addr_of;
 #ifdef GPUCC_ARCH_D_ONLY
     ParFuncDesc*             par_desc;
     ParChunkResult*          par_chunk_res;
@@ -400,6 +407,33 @@ struct FuncCompilerT {
         const_local_bloom |= (1ULL << (sc->locals[idx].name_hash & 63u));
         if (num_const_locals < 64u) sc->const_local_list[num_const_locals++] = (uint16_t)idx;
         else num_const_locals = 65u; // overflow sentinel -> scan locals[]
+    }
+    __device__ __forceinline__ void mark_local_mutated(uint32_t idx) {
+        if (idx < FC_MAX_LOCALS) sc->local_mutated[idx >> 6] |= (1ULL << (idx & 63u));
+    }
+    __device__ __forceinline__ void clear_local_mutated(uint32_t idx) {
+        if (idx < FC_MAX_LOCALS) sc->local_mutated[idx >> 6] &= ~(1ULL << (idx & 63u));
+    }
+    __device__ __forceinline__ bool is_local_mutated(uint32_t idx) const {
+        return (idx < FC_MAX_LOCALS) && (((sc->local_mutated[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL);
+    }
+    __device__ __forceinline__ void mark_local_assigned(uint32_t idx) {
+        if (idx < FC_MAX_LOCALS) sc->local_assigned[idx >> 6] |= (1ULL << (idx & 63u));
+    }
+    __device__ __forceinline__ void clear_local_assigned(uint32_t idx) {
+        if (idx < FC_MAX_LOCALS) sc->local_assigned[idx >> 6] &= ~(1ULL << (idx & 63u));
+    }
+    __device__ __forceinline__ bool is_local_assigned(uint32_t idx) const {
+        return (idx < FC_MAX_LOCALS) && (((sc->local_assigned[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL);
+    }
+    __device__ __forceinline__ void mark_local_addr_taken(uint32_t idx) {
+        if (idx < FC_MAX_LOCALS) sc->local_addr_taken[idx >> 6] |= (1ULL << (idx & 63u));
+    }
+    __device__ __forceinline__ void clear_local_addr_taken(uint32_t idx) {
+        if (idx < FC_MAX_LOCALS) sc->local_addr_taken[idx >> 6] &= ~(1ULL << (idx & 63u));
+    }
+    __device__ __forceinline__ bool is_local_addr_taken(uint32_t idx) const {
+        return (idx < FC_MAX_LOCALS) && (((sc->local_addr_taken[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL);
     }
 
     __device__ __forceinline__ bool is_token_lval_mut(uint32_t p, uint32_t s, uint32_t e) const {
@@ -572,6 +606,56 @@ struct FuncCompilerT {
         }
     }
 
+    __device__ __noinline__ void invalidate_const_locals_at_label(uint32_t s, uint32_t e) {
+        if (!has_any_const_local || num_locals == 0) return;
+        if (!is_kernel_model()) {
+            invalidate_mutated_locals(s, e);
+            return;
+        }
+        if constexpr (KERNEL_MODEL) {
+            bool any_cleared = false;
+            bool any_k1 = false;
+            uint64_t cl_bloom = 0ULL;
+            if (num_const_locals <= 64u) {
+                uint32_t w = 0;
+                for (uint32_t i = 0; i < num_const_locals; i++) {
+                    uint32_t li = sc->const_local_list[i];
+                    if (li < num_locals && sc->locals[li].known_kind == 1) {
+                        if (is_local_mutated(li)) {
+                            sc->locals[li].known_kind = 0;
+                            any_cleared = true;
+                        } else {
+                            sc->const_local_list[w++] = (uint16_t)li;
+                            cl_bloom |= (1ULL << (sc->locals[li].name_hash & 63u));
+                            any_k1 = true;
+                        }
+                    }
+                }
+                num_const_locals = w;
+            } else {
+                for (uint32_t i = 0; i < num_locals; i++) {
+                    if (sc->locals[i].known_kind == 1) {
+                        if (is_local_mutated(i)) {
+                            sc->locals[i].known_kind = 0;
+                            any_cleared = true;
+                        } else {
+                            cl_bloom |= (1ULL << (sc->locals[i].name_hash & 63u));
+                            any_k1 = true;
+                        }
+                    }
+                }
+            }
+            if (any_cleared) const_memo_epoch++;
+            if (!any_k1) {
+                has_any_const_local = false;
+                const_local_bloom = 0ULL;
+                return;
+            }
+            const_local_bloom = cl_bloom;
+            if (s < e) invalidate_mutated_locals(s, e);
+        }
+    }
+
     __device__ inline int32_t alloc_stack(uint32_t size, uint32_t align) {
         if (align < 8) align = 8;
         if (size == 0) size = 8;
@@ -585,7 +669,7 @@ struct FuncCompilerT {
         return off;
     }
 
-    __device__ inline void add_local(uint64_t nh, uint32_t no, uint32_t nl, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0, uint8_t known_kind = 0, int32_t known_sym_id = -1) {
+    __device__ inline void add_local(uint64_t nh, uint32_t no, uint32_t nl, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0, uint8_t known_kind = 0, int32_t known_sym_id = -1, bool has_init_val = true) {
         if (num_locals < FC_MAX_LOCALS) {
             uint32_t idx = num_locals++;
             uint32_t b = (uint32_t)(nh & 255u);
@@ -597,6 +681,20 @@ struct FuncCompilerT {
             lv.rbp_off      = rbp_off;
             lv.kind         = kind;
             lv.known_kind   = known_kind;
+            clear_local_addr_taken(idx);
+            if (kind == 0) {
+                if (!has_init_val) {
+                    clear_local_assigned(idx);
+                    clear_local_mutated(idx);
+                } else {
+                    mark_local_assigned(idx);
+                    if (known_kind == 1) clear_local_mutated(idx);
+                    else mark_local_mutated(idx);
+                }
+            } else {
+                clear_local_assigned(idx);
+                clear_local_mutated(idx);
+            }
             if (known_kind == 1) register_const_local(idx);
             if (kind == 0 && known_kind == 4 && known_sym_id >= 0) has_any_cleanup = true;
             lv.prev_local   = local_hash_ptr[b];
@@ -674,8 +772,12 @@ struct FuncCompilerT {
             if (popped_const) const_memo_epoch++;
             num_ltypedefs = sc->ltypedef_base[scope_depth];
             num_llabels = sc->scope_llabel_base[scope_depth];
+            bool has_own_label = false;
+            for (uint32_t li = sc->scope_label_base[scope_depth]; li < num_labels; li++) {
+                if (sc->labels[li].inline_id == cur_inline_id) { has_own_label = true; break; }
+            }
             if (reclaim_frame && scope_depth >= 1u &&
-                num_labels == sc->scope_label_base[scope_depth] &&
+                !has_own_label &&
                 frame_used > sc->scope_frame_base[scope_depth]) {
                 frame_used = sc->scope_frame_base[scope_depth];
             }
@@ -861,7 +963,7 @@ struct FuncCompilerT {
 
     // Zero-ABI-call iterative Shunting-Yard integer constant evaluator for pure arithmetic ranges!
     // Returns: 1 = evaluated cleanly (out_val set), 0 = definitely impure (runtime var/call), -1 = needs ConstEval fallback.
-    __device__ __noinline__ int try_eval_fast_const(uint32_t s, uint32_t e, int64_t& out_val) const {
+    __device__ __noinline__ int try_eval_fast_const(uint32_t s, uint32_t e, int64_t& out_val, bool allow_locals = true) const {
         int64_t vst[24];
         uint8_t ust[24];
         uint8_t ost[24];
@@ -949,7 +1051,7 @@ struct FuncCompilerT {
                     int32_t li = find_local(h, nm, nl);
                     if (li >= 0) {
                         const LocalVar& lv = sc->locals[li];
-                        if (lv.kind == 0 && lv.known_kind == 1) {
+                        if (allow_locals && lv.kind == 0 && lv.known_kind == 1) {
                             if (vsp >= 24) return -1;
                             vst[vsp] = lv.enum_val;
                             ust[vsp] = env->types[lv.type_id].is_unsigned ? 1u : 0u;
@@ -1024,11 +1126,11 @@ struct FuncCompilerT {
         return 1;
     }
 
-    __device__ __noinline__ bool is_range_pure_const(uint32_t s, uint32_t e, int64_t& out_val, int pdep = 0) {
+    __device__ __noinline__ bool is_range_pure_const(uint32_t s, uint32_t e, int64_t& out_val, int pdep = 0, bool allow_locals = true) {
         ConstProfGuard _pg(prof);
         if (pdep > 48 || s >= e || e - s > 16384) return false;
         uint32_t orig_s = s, orig_e = e;
-        if (orig_e - orig_s >= 6u) {
+        if (allow_locals && orig_e - orig_s >= 6u) {
             const ConstMemoEntry& me = sc->const_memo[memo_idx(orig_s, orig_e)];
             if (me.epoch == const_memo_epoch && me.s == orig_s && me.e == orig_e) {
                 if (me.status == 1u) { out_val = me.val; return true; }
@@ -1042,7 +1144,7 @@ struct FuncCompilerT {
             if (k0 == TK_IDENT) {
                 int32_t li = find_local(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
                 if (li >= 0) {
-                    if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
+                    if (allow_locals && sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                     return false;
                 }
@@ -1060,7 +1162,7 @@ struct FuncCompilerT {
             if (k0 == TK_IDENT) {
                 int32_t li = find_local(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
                 if (li >= 0) {
-                    if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
+                    if (allow_locals && sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                     return false;
                 }
@@ -1071,6 +1173,7 @@ struct FuncCompilerT {
             return false;
         }
         auto memo_store = [&](bool ok, int64_t v, uint8_t is_b) -> bool {
+            if (!allow_locals) return ok;
             if (orig_e - orig_s >= 6u) {
                 sc->const_memo[memo_idx(orig_s, orig_e)] = {orig_s, orig_e, const_memo_epoch, ok ? (uint8_t)1u : (uint8_t)2u, is_b, 0u, v};
             }
@@ -1086,7 +1189,7 @@ struct FuncCompilerT {
         if (dm && s + 3 < e && __ldg(cur.kinds + s) == TK_BUILTIN_CONSTANT_P &&
             __ldg(cur.kinds + s + 1) == TK_LPAREN && __ldg(dm + s + 1) == e - 1) {
             int64_t dummy = 0;
-            out_val = is_range_pure_const(s + 2, e - 1, dummy, pdep + 1) ? 1 : 0;
+            out_val = is_range_pure_const(s + 2, e - 1, dummy, pdep + 1, allow_locals) ? 1 : 0;
             return memo_store(true, out_val, 1);
         }
         // O(1) Fast-path for Linux `BUILD_BUG_ON_ZERO(e)` = `(int)(sizeof(struct { int : (-!!(e)); }))` -> always 0!
@@ -1160,9 +1263,9 @@ struct FuncCompilerT {
             uint32_t ts = s, te = e, tq = qpos, tc = cpos;
             for (int t_iter = 0; t_iter < 48; t_iter++) {
                 int64_t cv = 0;
-                int fr = try_eval_fast_const(ts, tq, cv);
+                int fr = try_eval_fast_const(ts, tq, cv, allow_locals);
                 if (fr == 0) return memo_store(false, 0, 0);
-                if (fr < 0 && !is_range_pure_const(ts, tq, cv, pdep + 1)) return memo_store(false, 0, 0);
+                if (fr < 0 && !is_range_pure_const(ts, tq, cv, pdep + 1, allow_locals)) return memo_store(false, 0, 0);
                 if (cv != 0) {
                     if (tq + 1 == tc) { out_val = cv; return memo_store(true, out_val, 0); }
                     ts = tq + 1; te = tc;
@@ -1186,10 +1289,10 @@ struct FuncCompilerT {
                     }
                 }
                 if (tq == UINT32_MAX || tc == UINT32_MAX) {
-                    int fr2 = try_eval_fast_const(ts, te, out_val);
+                    int fr2 = try_eval_fast_const(ts, te, out_val, allow_locals);
                     if (fr2 == 1) return memo_store(true, out_val, 0);
                     if (fr2 == 0) return memo_store(false, 0, 0);
-                    bool ok = is_range_pure_const(ts, te, out_val, pdep + 1);
+                    bool ok = is_range_pure_const(ts, te, out_val, pdep + 1, allow_locals);
                     return memo_store(ok, out_val, 0);
                 }
             }
@@ -1202,7 +1305,7 @@ struct FuncCompilerT {
             int pd = 0, bd = 0, sd = 0;
             while (true) {
                 int64_t sv = 0;
-                if (!is_range_pure_const(seg_s, p, sv, pdep + 1)) return memo_store(false, 0, 0);
+                if (!is_range_pure_const(seg_s, p, sv, pdep + 1, allow_locals)) return memo_store(false, 0, 0);
                 if (sv != 0) { out_val = 1; return memo_store(true, 1, 1); }
                 if (p >= e) { out_val = 0; return memo_store(true, 0, 1); }
                 seg_s = p + 1;
@@ -1227,7 +1330,7 @@ struct FuncCompilerT {
             int pd = 0, bd = 0, sd = 0;
             while (true) {
                 int64_t sv = 0;
-                if (!is_range_pure_const(seg_s, p, sv, pdep + 1)) return memo_store(false, 0, 0);
+                if (!is_range_pure_const(seg_s, p, sv, pdep + 1, allow_locals)) return memo_store(false, 0, 0);
                 if (sv == 0) { out_val = 0; return memo_store(true, 0, 1); }
                 if (p >= e) { out_val = 1; return memo_store(true, 1, 1); }
                 seg_s = p + 1;
@@ -1247,7 +1350,7 @@ struct FuncCompilerT {
         }
         // Fast zero-ABI-call iterative Shunting-Yard evaluator (handles >95% of pure integer clauses in ~120 cycles!)
         {
-            int fr = try_eval_fast_const(s, e, out_val);
+            int fr = try_eval_fast_const(s, e, out_val, allow_locals);
             if (fr == 1) return memo_store(true, out_val, 0);
             if (fr == 0) return memo_store(false, 0, 0);
         }
@@ -1279,7 +1382,7 @@ struct FuncCompilerT {
                         if (bd == 0) rb = r - 1;
                     }
                     int64_t dummy_idx = 0;
-                    if (rb != UINT32_MAX && q + 1 < rb && is_range_pure_const(q + 1, rb, dummy_idx, pdep + 1)) {
+                    if (rb != UINT32_MAX && q + 1 < rb && is_range_pure_const(q + 1, rb, dummy_idx, pdep + 1, allow_locals)) {
                         p = rb;
                         continue;
                     }
@@ -1321,7 +1424,7 @@ struct FuncCompilerT {
                                 rb = r - 1;
                             }
                             int64_t dummy_idx = 0;
-                            if (!is_range_pure_const(q + 1, rb, dummy_idx, pdep + 1)) {
+                            if (!is_range_pure_const(q + 1, rb, dummy_idx, pdep + 1, allow_locals)) {
                                 return memo_store(false, 0, 0);
                             }
                             q = rb;
@@ -1362,7 +1465,8 @@ struct FuncCompilerT {
                 }
                 if (d == 0 && comma_at != UINT32_MAX) {
                     int64_t tmp1 = 0, tmp2 = 0;
-                    if (is_range_pure_const(p + 2, comma_at, tmp1) && is_range_pure_const(comma_at + 1, q - 1, tmp2)) {
+                    if (is_range_pure_const(p + 2, comma_at, tmp1, pdep + 1, allow_locals) &&
+                        is_range_pure_const(comma_at + 1, q - 1, tmp2, pdep + 1, allow_locals)) {
                         p = q - 1;
                         continue;
                     }
@@ -1376,7 +1480,7 @@ struct FuncCompilerT {
                 int32_t li = find_local(h, nm, nl);
                 if (li >= 0) {
                     if (sc->locals[li].kind == 3 || sc->locals[li].kind == 2 ||
-                        (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1)) continue; // local enumval/typedef/known const
+                        (allow_locals && sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1)) continue; // local enumval/typedef/known const
                     return false; // local variable!
                 }
                 int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
@@ -1412,7 +1516,7 @@ struct FuncCompilerT {
                     }
                     if (d == 0) {
                         int64_t fv = 0;
-                        if (is_range_pure_const(p + 2, q - 1, fv, pdep + 1)) {
+                        if (is_range_pure_const(p + 2, q - 1, fv, pdep + 1, allow_locals)) {
                             uint64_t u = (uint64_t)fv;
                             if (u != 0ULL && (((u | (u - 1ULL)) & ((u | (u - 1ULL)) + 1ULL)) == 0ULL)) {
                                 p = q - 1;
@@ -1461,6 +1565,7 @@ struct FuncCompilerT {
         TokCursor ec{cur.ts, s, e, cur.dscr};
         LocalTypedefTable lt = get_ltabs();
         ConstEval ev{ec, *env, 0, &lt};
+        ev.no_const_locals = !allow_locals;
         out_val = ev.eval_cond();
         bool ok = (ec.pos == e && !ev.failed);
         return memo_store(ok, out_val, 0);
@@ -1468,13 +1573,26 @@ struct FuncCompilerT {
 
     // Helper: check if token range [a, b) may have runtime side effects
     __device__ __noinline__ bool range_may_have_se(uint32_t a, uint32_t b) {
+        const uint32_t* dm = cur.ts->d_match;
         for (uint32_t p = a; p < b; p++) {
             uint8_t k = cur.kinds[p];
             if (k == TK_INC || k == TK_DEC || k == TK_ASM || k == TK_LBRACE ||
                 (k >= TK_ASSIGN && k <= TK_OR_ASSIGN)) return true;
             if (k == TK_IDENT && p + 1 < b && cur.kinds[p + 1] == TK_LPAREN) {
+                if (p > a && (cur.kinds[p - 1] == TK_ARROW || cur.kinds[p - 1] == TK_DOT)) return true;
                 int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
                 if (sid < 0 || (env->syms[sid].is_inline_asm != 2 && env->syms[sid].is_inline_asm != 3)) return true;
+            }
+            if (k == TK_LPAREN && p > a) {
+                uint8_t pk = cur.kinds[p - 1];
+                if (pk == TK_RBRACK) return true;
+                if (pk == TK_RPAREN) {
+                    uint32_t lp = dm ? __ldg(dm + p - 1) : UINT32_MAX;
+                    if (lp == UINT32_MAX || lp < a || lp >= p - 1) return true;
+                    TokCursor tc{cur.ts, lp + 1, p - 1, cur.dscr};
+                    LocalTypedefTable lt = get_ltabs();
+                    if (!is_type_start(tc, *env, &lt)) return true;
+                }
             }
         }
         return false;
@@ -1485,11 +1603,11 @@ struct FuncCompilerT {
     // `likely(0 && ...)`, `flags & 0`, `!1`, and constant-return `static inline`!
     // If `out_has_se` is non-null, sets `*out_has_se = true` when a runtime operand must still
     // be evaluated for side effects before taking the known constant branch!
-    __device__ __noinline__ bool is_range_const_bool(uint32_t s, uint32_t e, int64_t& out_val, int bdep = 0, bool* out_has_se = nullptr) {
+    __device__ __noinline__ bool is_range_const_bool(uint32_t s, uint32_t e, int64_t& out_val, int bdep = 0, bool* out_has_se = nullptr, bool allow_locals = true) {
         ConstProfGuard _pg(prof);
         if (bdep > 48 || s >= e || e - s > 16384) return false;
         uint32_t orig_s = s, orig_e = e;
-        if (orig_e - orig_s >= 6u) {
+        if (allow_locals && orig_e - orig_s >= 6u) {
             const ConstMemoEntry& me = sc->const_memo[memo_idx(orig_s, orig_e)];
             if (me.epoch == const_memo_epoch && me.s == orig_s && me.e == orig_e) {
                 if (me.status == 1u || me.status == 3u) { out_val = me.val; return true; }
@@ -1508,7 +1626,7 @@ struct FuncCompilerT {
             if (k0 == TK_IDENT) {
                 int32_t li = find_local(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
                 if (li >= 0) {
-                    if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
+                    if (allow_locals && sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                     return false;
                 }
@@ -1526,7 +1644,7 @@ struct FuncCompilerT {
             if (k0 == TK_IDENT) {
                 int32_t li = find_local(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
                 if (li >= 0) {
-                    if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
+                    if (allow_locals && sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                     return false;
                 }
@@ -1537,6 +1655,7 @@ struct FuncCompilerT {
             return false;
         }
         auto memo_bstore = [&](bool ok, int64_t v, bool has_se_flag, bool pure_bool) -> bool {
+            if (!allow_locals) return ok;
             if (orig_e - orig_s >= 6u) {
                 uint32_t mi = memo_idx(orig_s, orig_e);
                 const ConstMemoEntry& cur_m = sc->const_memo[mi];
@@ -1578,7 +1697,7 @@ struct FuncCompilerT {
             }
             if (semi0 != UINT32_MAX && semi0 > s + 4u && semi0 + 2u < e - 1u) {
                 int64_t init_v = 0;
-                if (is_range_pure_const(s + 4u, semi0, init_v)) {
+                if (is_range_pure_const(s + 4u, semi0, init_v, 0, allow_locals)) {
                     uint32_t last_s = semi0 + 1u;
                     bool safe_tail = true;
                     pd = 0; bd = 0; sd = 0;
@@ -1642,7 +1761,7 @@ struct FuncCompilerT {
         if (dm && s + 3 < e && __ldg(cur.kinds + s) == TK_BUILTIN_CONSTANT_P &&
             __ldg(cur.kinds + s + 1) == TK_LPAREN && __ldg(dm + s + 1) == e - 1) {
             int64_t dummy = 0;
-            out_val = is_range_pure_const(s + 2, e - 1, dummy, bdep + 1) ? 1 : 0;
+            out_val = is_range_pure_const(s + 2, e - 1, dummy, bdep + 1, allow_locals) ? 1 : 0;
             return memo_bstore(true, out_val, false, true);
         }
         // Unwrap `__builtin_expect(inner, expected)` using O(1) d_match jumps!
@@ -1660,7 +1779,7 @@ struct FuncCompilerT {
                 }
                 if (comma_at != UINT32_MAX) {
                     bool se = false;
-                    bool ok = is_range_const_bool(s + 2, comma_at, out_val, bdep + 1, out_has_se ? &se : nullptr);
+                    bool ok = is_range_const_bool(s + 2, comma_at, out_val, bdep + 1, out_has_se ? &se : nullptr, allow_locals);
                     if (ok && out_has_se && se) *out_has_se = true;
                     return memo_bstore(ok, out_val, se, false);
                 }
@@ -1743,17 +1862,18 @@ struct FuncCompilerT {
         // 1. Ternary `C ? T : F` (lowest precedence after comma)
         if (qpos != UINT32_MAX && cpos != UINT32_MAX) {
             int64_t cv = 0; bool cse = false;
-            if (is_range_const_bool(s, qpos, cv, bdep + 1, out_has_se ? &cse : nullptr)) {
+            if (is_range_const_bool(s, qpos, cv, bdep + 1, out_has_se ? &cse : nullptr, allow_locals)) {
+                bool arm_allow_loc = allow_locals && !cse;
                 if (cv != 0) {
                     if (qpos + 1 == cpos) { if (out_has_se && cse) *out_has_se = true; out_val = 1; return memo_bstore(true, 1, cse, false); }
                     bool tse = false;
-                    if (is_range_const_bool(qpos + 1, cpos, out_val, bdep + 1, out_has_se ? &tse : nullptr)) {
+                    if (is_range_const_bool(qpos + 1, cpos, out_val, bdep + 1, out_has_se ? &tse : nullptr, arm_allow_loc)) {
                         if (out_has_se && (cse || tse)) *out_has_se = true;
                         return memo_bstore(true, out_val, cse || tse, false);
                     }
                 } else {
                     bool fse = false;
-                    if (is_range_const_bool(cpos + 1, e, out_val, bdep + 1, out_has_se ? &fse : nullptr)) {
+                    if (is_range_const_bool(cpos + 1, e, out_val, bdep + 1, out_has_se ? &fse : nullptr, arm_allow_loc)) {
                         if (out_has_se && (cse || fse)) *out_has_se = true;
                         return memo_bstore(true, out_val, cse || fse, false);
                     }
@@ -1765,13 +1885,14 @@ struct FuncCompilerT {
         if (first_lor != UINT32_MAX) {
             uint32_t seg_s = s, p = first_lor;
             bool all_const = true, any_se = false;
+            bool allow_loc = allow_locals;
             bool is_kern = is_kernel_model();
             int pd = 0, bd = 0, sd = 0;
             while (true) {
                 int64_t sv = 0; bool sse = false;
                 bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
-                if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {
-                    if (sse) any_se = true;
+                if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr, allow_loc)) {
+                    if (sse) { any_se = true; allow_loc = false; }
                     if (sv != 0) {
                         if (all_const || out_has_se || !any_se) {
                             if (out_has_se && any_se) *out_has_se = true;
@@ -1783,6 +1904,7 @@ struct FuncCompilerT {
                 } else {
                     all_const = false;
                     if (!any_se && range_may_have_se(seg_s, p)) any_se = true;
+                    if (any_se) allow_loc = false;
                     if (any_se && !out_has_se) return memo_bstore(false, 0, false, false);
                 }
                 if (p >= e) {
@@ -1811,13 +1933,14 @@ struct FuncCompilerT {
         if (first_land != UINT32_MAX) {
             uint32_t seg_s = s, p = first_land;
             bool all_const = true, any_se = false;
+            bool allow_loc = allow_locals;
             bool is_kern = is_kernel_model();
             int pd = 0, bd = 0, sd = 0;
             while (true) {
                 int64_t sv = 0; bool sse = false;
                 bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
-                if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {
-                    if (sse) any_se = true;
+                if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr, allow_loc)) {
+                    if (sse) { any_se = true; allow_loc = false; }
                     if (sv == 0) {
                         if (all_const || out_has_se || !any_se) {
                             if (out_has_se && any_se) *out_has_se = true;
@@ -1829,6 +1952,7 @@ struct FuncCompilerT {
                 } else {
                     all_const = false;
                     if (!any_se && range_may_have_se(seg_s, p)) any_se = true;
+                    if (any_se) allow_loc = false;
                     if (any_se && !out_has_se) return memo_bstore(false, 0, false, false);
                 }
                 if (p >= e) {
@@ -1869,11 +1993,11 @@ struct FuncCompilerT {
                     if (pk != TK_IDENT && pk != TK_INT && pk != TK_CHAR && pk != TK_RPAREN &&
                         pk != TK_RBRACK && pk != TK_RBRACE && pk != TK_INC && pk != TK_DEC) continue;
                     int64_t v = 0;
-                    if (is_range_pure_const(p + 1, e, v) && v == 0) {
-                        bool lhs_se = range_may_have_se(s, p);
+                    bool lhs_se = range_may_have_se(s, p);
+                    if (is_range_pure_const(p + 1, e, v, 0, allow_locals && !lhs_se) && v == 0) {
                         if (!lhs_se || out_has_se) { if (out_has_se && lhs_se) *out_has_se = true; out_val = 0; return memo_bstore(true, 0, lhs_se, false); }
                     }
-                    if (is_range_pure_const(s, p, v) && v == 0) {
+                    if (is_range_pure_const(s, p, v, 0, allow_locals) && v == 0) {
                         bool rhs_se = range_may_have_se(p + 1, e);
                         if (!rhs_se || out_has_se) { if (out_has_se && rhs_se) *out_has_se = true; out_val = 0; return memo_bstore(true, 0, rhs_se, false); }
                     }
@@ -1883,7 +2007,7 @@ struct FuncCompilerT {
         // 5. Unary `!expr` (only when NO top-level binary operator splits the expression)
         if (s + 1 < e && __ldg(cur.kinds + s) == TK_BANG && !has_bin_after_s) {
             int64_t iv = 0; bool ise = false;
-            if (is_range_const_bool(s + 1, e, iv, bdep + 1, out_has_se ? &ise : nullptr)) {
+            if (is_range_const_bool(s + 1, e, iv, bdep + 1, out_has_se ? &ise : nullptr, allow_locals)) {
                 if (out_has_se && ise) *out_has_se = true;
                 out_val = (iv == 0) ? 1 : 0;
                 return memo_bstore(true, out_val, ise, false);
@@ -1892,11 +2016,11 @@ struct FuncCompilerT {
         // Fast reject: if an impure token (`->`, `.`, `[`, `{`, `=`, `++`, etc.) was seen at top level and no `sizeof`/`__builtin_*` wraps it!
         if (has_impure && !has_meta_kw) return memo_bstore(false, 0, false, false);
         if (!has_impure && !has_meta_kw) {
-            int fr = try_eval_fast_const(s, e, out_val);
+            int fr = try_eval_fast_const(s, e, out_val, allow_locals);
             if (fr == 1) return memo_bstore(true, out_val, false, true);
             if (fr == 0) return memo_bstore(false, 0, false, false);
         }
-        bool ok = is_range_pure_const(s, e, out_val);
+        bool ok = is_range_pure_const(s, e, out_val, 0, allow_locals);
         if (!ok) return memo_bstore(false, 0, false, false);
         return true;
     }
@@ -2150,10 +2274,11 @@ struct FuncCompilerT {
         bool t128 = (t.kind == TY_I128 || t.kind == TY_U128);
         if (f128 && t128) return;
         if (t128 && !f128) {
-            emit_cast(from_tid, (t.kind == TY_U128) ? TID_U64 : TID_I64);
+            bool src_u = (f.is_unsigned != 0 || f.kind == TY_BOOL || f.kind == TY_PTR);
+            emit_cast(from_tid, src_u ? TID_U64 : TID_I64);
             int32_t s = alloc_stack(16, 16);
             a.mov_mr64(RBP, s, RAX);
-            if (t.kind == TY_U128) { a.xor_rr32(RCX, RCX); a.mov_mr64(RBP, s + 8, RCX); }
+            if (src_u) { a.xor_rr32(RCX, RCX); a.mov_mr64(RBP, s + 8, RCX); }
             else { a.cqo(); a.mov_mr64(RBP, s + 8, RDX); }
             a.lea(RAX, RBP, s, 16);
             return;
@@ -2603,7 +2728,7 @@ struct FuncCompilerT {
                 const TypeRec& hft = env->types[hs.type_id];
                 uint32_t nparams = (hft.kind == TY_FUNC) ? hft.members_count : 0;
                 uint32_t arg_s[16], arg_e[16];
-                int nargs = 0;
+                int nargs = 0, total_args = 0;
                 uint32_t save_call_pos = cur.pos;
                 cur.match(TK_LPAREN);
                 while (cur.pos < cur.end && cur.kind() != TK_RPAREN && cur.kind() != TK_EOF) {
@@ -2619,9 +2744,14 @@ struct FuncCompilerT {
                         cur.pos++;
                     }
                     if (nargs < 16) { arg_s[nargs] = as; arg_e[nargs] = cur.pos; nargs++; }
+                    total_args++;
                     if (!cur.match(TK_COMMA)) break;
                 }
                 cur.match(TK_RPAREN);
+                if (nparams > 16u || total_args > 16) {
+                    cur.pos = save_call_pos;
+                    return false;
+                }
 
                 // For `is_inline_asm == 4`, ONLY inline at depth 0 if an argument ACTUALLY tested in `if(...)`
                 // (`if_param_mask` stored in `hs.val`) is a known compile-time constant!
@@ -2668,6 +2798,13 @@ struct FuncCompilerT {
                 }
                 uint32_t save_inl_ir = a.pos, save_inl_rel = a.num_relocs;
                 bool save_inl_ovf = a.overflow;
+                int32_t save_inl_frame = frame_used, save_inl_max_frame = max_frame_used;
+                const TypeRec& inl_rt = env->types[hft.base];
+                bool inl_is_agg = (ty_is_agg(inl_rt) && inl_rt.size > 0);
+                int32_t inl_ret_slot = inl_is_agg ? alloc_stack(inl_rt.size, inl_rt.align) : 0;
+                int32_t f_before_inline = frame_used;
+                bool any_arg_expr_alloc = false;
+                uint32_t saved_addr_labels = num_addr_labels;
                 bool all_args_pure = true;
                 for (int ai = 0; ai < nargs && ai < 16; ai++) {
                     if (range_may_have_se(arg_s[ai], arg_e[ai])) { all_args_pure = false; break; }
@@ -2726,7 +2863,9 @@ struct FuncCompilerT {
                             pcval[i] = gadd;
                         } else {
                             cur.pos = arg_s[i]; cur.end = arg_e[i];
+                            int32_t f_pre_arg = frame_used;
                             ExprVal av = gen_assign(depth + 1);
+                            if (frame_used != f_pre_arg) any_arg_expr_alloc = true;
                             uint32_t dt = ty_decay(*env, av.type_id);
                             if (!ty_is_agg(pt)) emit_cast(dt, pr.type_id);
                             emit_store(pr.type_id, RBP, pslot[i]);
@@ -2734,6 +2873,7 @@ struct FuncCompilerT {
                     }
                 }
 
+                int32_t f_after_args = frame_used;
                 push_scope();
                 for (uint32_t i = 0; i < nparams && i < 16 && (hft.members_start + i) < env->max_params; i++) {
                     const FuncParamRec& pr = env->params[hft.members_start + i];
@@ -2753,12 +2893,8 @@ struct FuncCompilerT {
                 fn_local_base = num_locals;
                 cur_inline_id = ++inline_seq;
                 sret_rbp_off = 0;
-                const TypeRec& inl_rt = env->types[hft.base];
-                bool inl_is_agg = (ty_is_agg(inl_rt) && inl_rt.size > 0);
-                int32_t inl_ret_slot = 0;
                 SysvClass inl_rc{};
                 if (inl_is_agg) {
-                    inl_ret_slot = alloc_stack(inl_rt.size, inl_rt.align);
                     inl_rc = classify_sysv_agg(*env, hft.base);
                     if (inl_rc.n_eightbytes == 0) {
                         int32_t sret_ptr_slot = alloc_stack(8, 8);
@@ -2816,12 +2952,18 @@ struct FuncCompilerT {
                 sret_rbp_off = saved_sret;
                 stmt_terminated = (hs.is_noreturn != 0 || (!had_ret && body_term)) ? true : saved_term;
                 neq_ptr_local = saved_neq_ptr;
-                pop_scope(false, !inl_is_agg);
+                pop_scope(false, false);
+                if (num_addr_labels == saved_addr_labels) {
+                    int32_t reclaim_to = any_arg_expr_alloc ? f_after_args : f_before_inline;
+                    if (frame_used > reclaim_to) frame_used = reclaim_to;
+                }
                 cur = saved_caller;
                 if (folded_inl_imm) {
                     a.pos = save_inl_ir;
                     a.num_relocs = save_inl_rel;
                     a.overflow = save_inl_ovf;
+                    frame_used = save_inl_frame;
+                    max_frame_used = save_inl_max_frame;
                     a.mov_ri64(RAX, (uint64_t)inl_cv);
                 }
                 if (prof && inline_depth == 0) prof->clk_inline += (gpu_wall_clock64() - pt_inl0);
@@ -2905,7 +3047,7 @@ struct FuncCompilerT {
 
         // Parse and evaluate arguments right-to-left? No, evaluate left-to-right into temp stack slots
         // so nested calls inside arguments NEVER collide!
-        static constexpr int MAX_CALL_ARGS = 32;
+        static constexpr int MAX_CALL_ARGS = 128;
         struct ArgSlot {
             uint32_t tid;
             int32_t  rbp_off;
@@ -3189,6 +3331,7 @@ struct FuncCompilerT {
                 uint32_t save_p = cur.pos + 1;
                 uint32_t save_c = a.pos;
                 uint32_t save_r = a.num_relocs;
+                int32_t save_fu = frame_used, save_mfu = max_frame_used;
                 cur.pos++;
                 ExprVal v = gen_addr(depth + 1);
                 if (cur.kind() != TK_RPAREN) {
@@ -3196,6 +3339,8 @@ struct FuncCompilerT {
                     cur.pos = save_p;
                     a.pos = save_c;
                     a.num_relocs = save_r;
+                    frame_used = save_fu;
+                    max_frame_used = save_mfu;
                     v = gen_expr(depth + 1);
                     v.is_lval = false;
                 }
@@ -3218,6 +3363,8 @@ struct FuncCompilerT {
             if (li >= 0) {
                 LocalVar& lv = sc->locals[li];
                 if (lv.kind == 0) {
+                    mark_local_mutated((uint32_t)li);
+                    if (in_addr_of > 0) mark_local_addr_taken((uint32_t)li);
                     if (lv.known_kind == 1) { lv.known_kind = 0; const_memo_epoch++; } // address taken / mutated via pointer!
                     uint32_t lsz = env->types[lv.type_id].size ? env->types[lv.type_id].size : 8;
                     a.lea(RAX, RBP, lv.rbp_off, lsz);
@@ -3561,6 +3708,7 @@ struct FuncCompilerT {
             while (cur.kind() == TK_IDENT && cur.kind(1) == TK_COLON) {
                 emit_label_def(cur.tok_val(), cur.tok_off(), cur.tok_len());
                 cur.pos += 2;
+                invalidate_const_locals_at_label(cur.pos, cur.end);
                 stmt_terminated = false;
             }
             if (cur.kind() == TK_RBRACE || cur.kind() == TK_EOF) break;
@@ -3834,8 +3982,10 @@ struct FuncCompilerT {
             // Dry-run controlling expression to get its exact decayed type with zero emitted code!
             uint32_t save_a = a.pos, save_r = a.num_relocs;
             bool save_ov = a.overflow;
+            int32_t save_fu = frame_used, save_mfu = max_frame_used;
             ExprVal ctrl = gen_assign(depth + 1);
             a.pos = save_a; a.num_relocs = save_r; a.overflow = save_ov;
+            frame_used = save_fu; max_frame_used = save_mfu;
             uint32_t ctrl_tid = ty_decay(*env, ctrl.type_id);
             cur.match(TK_COMMA);
 
@@ -4041,6 +4191,7 @@ struct FuncCompilerT {
                 const TypeRec& lt = env->types[ltid];
                 if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                     lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
+                    mark_local_mutated((uint32_t)li);
                     if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                     bool is_inc = (cur.kind(1) == TK_INC);
                     int32_t slot = sc->locals[li].rbp_off;
@@ -4106,6 +4257,7 @@ struct FuncCompilerT {
         uint32_t save_pos = cur.pos;
         uint32_t save_code = a.pos;
         uint32_t save_rel = a.num_relocs;
+        int32_t save_fu = frame_used, save_mfu = max_frame_used;
 
         ExprVal v = gen_primary(depth + 1);
 
@@ -4182,6 +4334,8 @@ struct FuncCompilerT {
                     cur.pos = save_pos;
                     a.pos = save_code;
                     a.num_relocs = save_rel;
+                    frame_used = save_fu;
+                    max_frame_used = save_mfu;
                     lv = gen_addr(depth + 1);
                 }
                 cur.pos++; // consume ++/--
@@ -4200,6 +4354,20 @@ struct FuncCompilerT {
                     a.pop(RCX);
                     emit_store(lv.type_id, RCX, 0);
                     a.movsd_rr(XMM0, XMM2); // return OLD value!
+                } else if (ty_is_int128(env->types[lv.type_id])) {
+                    a.mov_rm64(R8, RAX, 0);
+                    a.mov_rm64(R9, RAX, 8);
+                    int32_t old_s = alloc_stack(16, 16);
+                    a.mov_mr64(RBP, old_s, R8);
+                    a.mov_mr64(RBP, old_s + 8, R9);
+                    a.mov_ri64(R10, 1);
+                    a.xor_rr32(R11, R11);
+                    if (is_inc) { a.add_rr64(R8, R10); a.adc_rr64(R9, R11); }
+                    else { a.sub_rr64(R8, R10); a.sbb_rr64(R9, R11); }
+                    a.pop(RCX);
+                    a.mov_mr64(RCX, 0, R8);
+                    a.mov_mr64(RCX, 8, R9);
+                    a.lea(RAX, RBP, old_s, 16);
                 } else {
                     emit_load(lv.type_id, RAX, 0, lv.addr_space);
                     if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
@@ -4254,8 +4422,29 @@ struct FuncCompilerT {
                             cur.pos = save;
                             return gen_postfix(depth + 1);
                         }
+                        if (tid < env->max_types && ty_is_int(env->types[tid]) && cur.kind() == TK_FLOAT) {
+                            uint64_t bits = cur.tok_val();
+                            double dv = 0.0;
+                            memcpy(&dv, &bits, 8);
+                            const TypeRec& dt = env->types[tid];
+                            uint8_t tk = dt.kind;
+                            uint64_t iv = 0;
+                            if (tk == TY_BOOL) iv = (dv != 0.0) ? 1ULL : 0ULL;
+                            else if (dt.is_unsigned) iv = (uint64_t)dv;
+                            else iv = (uint64_t)(int64_t)dv;
+                            if (tk == TY_I8 || (tk == TY_ENUM && dt.size == 1 && !dt.is_unsigned)) iv = (uint64_t)(int64_t)(int8_t)iv;
+                            else if (tk == TY_U8 || (tk == TY_ENUM && dt.size == 1 && dt.is_unsigned)) iv = (uint64_t)(uint8_t)iv;
+                            else if (tk == TY_I16 || (tk == TY_ENUM && dt.size == 2 && !dt.is_unsigned)) iv = (uint64_t)(int64_t)(int16_t)iv;
+                            else if (tk == TY_U16 || (tk == TY_ENUM && dt.size == 2 && dt.is_unsigned)) iv = (uint64_t)(uint16_t)iv;
+                            else if (tk == TY_I32 || (tk == TY_ENUM && dt.size == 4 && !dt.is_unsigned)) iv = (uint64_t)(int64_t)(int32_t)iv;
+                            else if (tk == TY_U32 || (tk == TY_ENUM && dt.size == 4 && dt.is_unsigned)) iv = (uint64_t)(uint32_t)iv;
+                            cur.pos++;
+                            a.mov_ri64(RAX, iv);
+                            return {tid, false, 0, 0};
+                        }
                         uint32_t save_ir = a.pos, save_rel = a.num_relocs;
                         bool save_ov = a.overflow;
+                        int32_t save_fu = frame_used, save_mfu = max_frame_used;
                         uint32_t us = cur.pos;
                         ExprVal v = gen_unary(depth + 1);
                         uint32_t ue = cur.pos;
@@ -4277,6 +4466,7 @@ struct FuncCompilerT {
                             }
                             if (pure_discard) {
                                 a.pos = save_ir; a.num_relocs = save_rel; a.overflow = save_ov;
+                                frame_used = save_fu; max_frame_used = save_mfu;
                             }
                             return {tid, false, 0, 0};
                         }
@@ -4311,9 +4501,12 @@ struct FuncCompilerT {
             // sizeof(expr): parse expression for its type WITHOUT emitting code!
             uint32_t save_code = a.pos;
             uint32_t save_rel  = a.num_relocs;
+            int32_t save_fu = frame_used, save_mfu = max_frame_used;
             ExprVal v = gen_unary(depth + 1);
             a.pos = save_code;
             a.num_relocs = save_rel;
+            frame_used = save_fu;
+            max_frame_used = save_mfu;
             tid = v.type_id;
             a.mov_ri64(RAX, is_al ? env->types[tid].align : env->types[tid].size);
             return {TID_U64, false, 0, 0};
@@ -4334,7 +4527,9 @@ struct FuncCompilerT {
         }
         if (k == TK_AMP) {
             cur.pos++;
+            in_addr_of++;
             ExprVal lv = gen_addr(depth + 1);
+            in_addr_of--;
             uint32_t ptid = lv.addr_space ? tu_make_ptr(*env, tu_make_addr_space(*env, lv.type_id, lv.addr_space))
                                           : tu_make_ptr(*env, lv.type_id);
             return {ptid, false, 0, 0};
@@ -4365,6 +4560,17 @@ struct FuncCompilerT {
                 a.pxor_xx(XMM1, XMM1);
                 if (env->types[dt].kind == TY_F32) { a.subss(XMM1, XMM0); a.movss_rr(XMM0, XMM1); }
                 else { a.subsd(XMM1, XMM0); a.movsd_rr(XMM0, XMM1); }
+            } else if (ty_is_int128(env->types[dt])) {
+                a.mov_rm64(R8, RAX, 0);
+                a.mov_rm64(R9, RAX, 8);
+                a.xor_rr32(RAX, RAX);
+                a.xor_rr32(RDX, RDX);
+                a.sub_rr64(RAX, R8);
+                a.sbb_rr64(RDX, R9);
+                int32_t s = alloc_stack(16, 16);
+                a.mov_mr64(RBP, s, RAX);
+                a.mov_mr64(RBP, s + 8, RDX);
+                a.lea(RAX, RBP, s, 16);
             } else {
                 uint32_t pt = ty_int_promote(*env, dt);
                 emit_cast(dt, pt);
@@ -4377,7 +4583,19 @@ struct FuncCompilerT {
         if (k == TK_TILDE) {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
-            uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
+            uint32_t vd = ty_decay(*env, v.type_id);
+            if (ty_is_int128(env->types[vd])) {
+                a.mov_rm64(R8, RAX, 0);
+                a.mov_rm64(R9, RAX, 8);
+                a.not64(R8);
+                a.not64(R9);
+                int32_t s = alloc_stack(16, 16);
+                a.mov_mr64(RBP, s, R8);
+                a.mov_mr64(RBP, s + 8, R9);
+                a.lea(RAX, RBP, s, 16);
+                return {vd, false, 0, 0};
+            }
+            uint32_t dt = ty_int_promote(*env, vd);
             emit_cast(v.type_id, dt);
             if (env->types[dt].size <= 4) { a.not32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
             else a.not64(RAX);
@@ -4394,6 +4612,12 @@ struct FuncCompilerT {
                 a.setcc(CC_E, RAX);
                 a.setcc(CC_NP, RCX);
                 a.and_rr64(RAX, RCX);
+            } else if (ty_is_int128(env->types[dt])) {
+                a.mov_rm64(RCX, RAX, 8);
+                a.mov_rm64(RAX, RAX, 0);
+                a.or_rr64(RAX, RCX);
+                a.test_rr64(RAX, RAX);
+                a.setcc(CC_E, RAX);
             } else {
                 a.test_rr64(RAX, RAX);
                 a.setcc(CC_E, RAX);
@@ -4413,6 +4637,7 @@ struct FuncCompilerT {
                         const TypeRec& lt = env->types[ltid];
                         if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                             lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
+                            mark_local_mutated((uint32_t)li);
                             if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                             int32_t slot = sc->locals[li].rbp_off;
                             cur.pos += 2;
@@ -4443,6 +4668,20 @@ struct FuncCompilerT {
                 }
                 a.pop(RCX);
                 emit_store(lv.type_id, RCX, 0);
+            } else if (ty_is_int128(env->types[lv.type_id])) {
+                a.mov_rm64(R8, RAX, 0);
+                a.mov_rm64(R9, RAX, 8);
+                a.mov_ri64(R10, 1);
+                a.xor_rr32(R11, R11);
+                if (is_inc) { a.add_rr64(R8, R10); a.adc_rr64(R9, R11); }
+                else { a.sub_rr64(R8, R10); a.sbb_rr64(R9, R11); }
+                a.pop(RCX);
+                a.mov_mr64(RCX, 0, R8);
+                a.mov_mr64(RCX, 8, R9);
+                int32_t new_s = alloc_stack(16, 16);
+                a.mov_mr64(RBP, new_s, R8);
+                a.mov_mr64(RBP, new_s + 8, R9);
+                a.lea(RAX, RBP, new_s, 16);
             } else {
                 emit_load(lv.type_id, RAX, 0, lv.addr_space);
                 if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
@@ -4464,63 +4703,169 @@ struct FuncCompilerT {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
 
-        // 128-bit integer binary operations (e.g. Linux lib/math/div64.c `(u128)a * b` & `prod >> 64`!)
+        // 128-bit integer binary operations (full 128-bit arithmetic, bitwise, shifts & comparisons)
         bool l128 = (lt.kind == TY_I128 || lt.kind == TY_U128);
         bool r128 = (rt.kind == TY_I128 || rt.kind == TY_U128);
         if (l128 || r128) {
-            uint32_t res128 = (lt.kind == TY_U128 || rt.kind == TY_U128) ? TID_U128 : TID_I128;
-            if (op == TK_STAR) {
-                // Full 64x64 -> 128-bit multiply (RDX:RAX = lo(LHS) * lo(RHS))
-                if (l128) a.mov_rm64(RCX, RCX, 0);
-                if (r128) a.mov_rm64(RAX, RAX, 0);
-                a.mul64(RCX);
+            if (op == TK_SHL || op == TK_SHR) {
+                if (!l128) {
+                    a.mov_rm64(RAX, RAX, 0);
+                    rtid = (rt.kind == TY_U128) ? TID_U64 : TID_I64;
+                } else {
+                    uint32_t res_sh = (lt.kind == TY_U128) ? TID_U128 : TID_I128;
+                    if (r128) a.mov_rm64(RAX, RAX, 0);
+                    a.mov_rr64(R10, RCX); // R10 = &lhs
+                    a.mov_rr64(RCX, RAX); // RCX = shift count
+                    a.cmp_ri64(RCX, 64);
+                    uint32_t j_ge64 = a.jcc_rel32(CC_AE);
+                    a.mov_rm64(RAX, R10, 0);
+                    a.mov_rm64(RDX, R10, 8);
+                    a.test_rr64(RCX, RCX);
+                    uint32_t j_done1 = a.jcc_rel32(CC_E);
+                    if (op == TK_SHL) {
+                        a.shl_cl64(RDX);
+                        a.mov_rr64(R11, RAX);
+                        a.shl_cl64(RAX);
+                        a.mov_ri64(R8, 64);
+                        a.sub_rr64(R8, RCX);
+                        a.mov_rr64(RCX, R8);
+                        a.shr_cl64(R11);
+                        a.or_rr64(RDX, R11);
+                        uint32_t j_done2 = a.jmp_rel32();
+                        a.patch_branch(j_ge64, a.pos);
+                        a.sub_ri64(RCX, 64);
+                        a.mov_rm64(RDX, R10, 0);
+                        a.shl_cl64(RDX);
+                        a.xor_rr32(RAX, RAX);
+                        a.patch_branch(j_done1, a.pos);
+                        a.patch_branch(j_done2, a.pos);
+                    } else {
+                        bool is_s = (lt.kind == TY_I128);
+                        a.shr_cl64(RAX);
+                        a.mov_rr64(R11, RDX);
+                        if (is_s) a.sar_cl64(RDX); else a.shr_cl64(RDX);
+                        a.mov_ri64(R8, 64);
+                        a.sub_rr64(R8, RCX);
+                        a.mov_rr64(RCX, R8);
+                        a.shl_cl64(R11);
+                        a.or_rr64(RAX, R11);
+                        uint32_t j_done2 = a.jmp_rel32();
+                        a.patch_branch(j_ge64, a.pos);
+                        a.sub_ri64(RCX, 64);
+                        a.mov_rm64(RAX, R10, 8);
+                        if (is_s) {
+                            a.sar_cl64(RAX);
+                            a.mov_rm64(RDX, R10, 8);
+                            a.sar_i64(RDX, 63);
+                        } else {
+                            a.shr_cl64(RAX);
+                            a.xor_rr32(RDX, RDX);
+                        }
+                        a.patch_branch(j_done1, a.pos);
+                        a.patch_branch(j_done2, a.pos);
+                    }
+                    int32_t s = alloc_stack(16, 16);
+                    a.mov_mr64(RBP, s, RAX);
+                    a.mov_mr64(RBP, s + 8, RDX);
+                    a.lea(RAX, RBP, s, 16);
+                    return res_sh;
+                }
+            } else {
+                uint32_t res128 = (lt.kind == TY_U128 || rt.kind == TY_U128) ? TID_U128 : TID_I128;
+                if (op == TK_SLASH || op == TK_PERCENT) {
+                    if (l128) { a.mov_rm64(RCX, RCX, 0); ltid = (lt.kind == TY_U128) ? TID_U64 : TID_I64; }
+                    if (r128) { a.mov_rm64(RAX, RAX, 0); rtid = (rt.kind == TY_U128) ? TID_U64 : TID_I64; }
+                    uint32_t r64 = emit_binary_op(op, ltid, rtid);
+                    emit_cast(r64, res128);
+                    return res128;
+                }
+                // Materialize RHS into (R10=rhs_lo, R11=rhs_hi)
+                if (r128) {
+                    a.mov_rm64(R10, RAX, 0);
+                    a.mov_rm64(R11, RAX, 8);
+                } else {
+                    bool ru = (rt.is_unsigned != 0 || rt.kind == TY_BOOL || rt.kind == TY_PTR);
+                    if (rt.size < 8 || ty_is_float(rt)) {
+                        a.push(RCX);
+                        emit_cast(rtid, ru ? TID_U64 : TID_I64);
+                        a.pop(RCX);
+                    }
+                    a.mov_rr64(R10, RAX);
+                    if (ru) a.xor_rr32(R11, R11);
+                    else { a.cqo(); a.mov_rr64(R11, RDX); }
+                }
+                // Materialize LHS into (R8=lhs_lo, R9=lhs_hi)
+                if (l128) {
+                    a.mov_rm64(R8, RCX, 0);
+                    a.mov_rm64(R9, RCX, 8);
+                } else {
+                    bool lu = (lt.is_unsigned != 0 || lt.kind == TY_BOOL || lt.kind == TY_PTR);
+                    if (ty_is_float(lt)) a.movsd_rr(XMM0, XMM1);
+                    else a.mov_rr64(RAX, RCX);
+                    if (lt.size < 8 || ty_is_float(lt)) {
+                        a.push(R10); a.push(R11);
+                        emit_cast(ltid, lu ? TID_U64 : TID_I64);
+                        a.pop(R11); a.pop(R10);
+                    }
+                    a.mov_rr64(R8, RAX);
+                    if (lu) a.xor_rr32(R9, R9);
+                    else { a.cqo(); a.mov_rr64(R9, RDX); }
+                }
+
+                if (op == TK_EQ || op == TK_NE) {
+                    a.xor_rr64(R8, R10);
+                    a.xor_rr64(R9, R11);
+                    a.or_rr64(R8, R9);
+                    a.test_rr64(R8, R8);
+                    a.setcc(op == TK_EQ ? CC_E : CC_NE, RAX);
+                    return TID_I32;
+                }
+                if (op >= TK_LT && op <= TK_GE) {
+                    bool is_u = (res128 == TID_U128);
+                    a.cmp_rr64(R9, R11);
+                    uint32_t j_eq = a.jcc_rel32(CC_E);
+                    uint8_t hi_cc = (op == TK_LT || op == TK_LE) ? (is_u ? CC_B : CC_L) : (is_u ? CC_A : CC_G);
+                    a.setcc(hi_cc, RAX);
+                    uint32_t j_done = a.jmp_rel32();
+                    a.patch_branch(j_eq, a.pos);
+                    a.cmp_rr64(R8, R10);
+                    uint8_t lo_cc = (op == TK_LT) ? CC_B : (op == TK_LE) ? CC_BE : (op == TK_GT) ? CC_A : CC_AE;
+                    a.setcc(lo_cc, RAX);
+                    a.patch_branch(j_done, a.pos);
+                    return TID_I32;
+                }
+
+                if (op == TK_PLUS) {
+                    a.mov_rr64(RAX, R8); a.mov_rr64(RDX, R9);
+                    a.add_rr64(RAX, R10); a.adc_rr64(RDX, R11);
+                } else if (op == TK_MINUS) {
+                    a.mov_rr64(RAX, R8); a.mov_rr64(RDX, R9);
+                    a.sub_rr64(RAX, R10); a.sbb_rr64(RDX, R11);
+                } else if (op == TK_STAR) {
+                    a.mov_rr64(RAX, R8);
+                    a.mul64(R10);
+                    a.imul_rr64(R9, R10);
+                    a.add_rr64(RDX, R9);
+                    a.imul_rr64(R11, R8);
+                    a.add_rr64(RDX, R11);
+                } else if (op == TK_AMP) {
+                    a.mov_rr64(RAX, R8); a.and_rr64(RAX, R10);
+                    a.mov_rr64(RDX, R9); a.and_rr64(RDX, R11);
+                } else if (op == TK_PIPE) {
+                    a.mov_rr64(RAX, R8); a.or_rr64(RAX, R10);
+                    a.mov_rr64(RDX, R9); a.or_rr64(RDX, R11);
+                } else if (op == TK_CARET) {
+                    a.mov_rr64(RAX, R8); a.xor_rr64(RAX, R10);
+                    a.mov_rr64(RDX, R9); a.xor_rr64(RDX, R11);
+                } else {
+                    a.mov_rr64(RAX, R8); a.mov_rr64(RDX, R9);
+                }
                 int32_t s = alloc_stack(16, 16);
                 a.mov_mr64(RBP, s, RAX);
                 a.mov_mr64(RBP, s + 8, RDX);
                 a.lea(RAX, RBP, s, 16);
                 return res128;
             }
-            if (op == TK_SHR && l128) {
-                // 128-bit right shift by RAX (handles both < 64 and >= 64 cleanly!)
-                if (r128) a.mov_rm64(RAX, RAX, 0);
-                a.mov_rr64(R10, RCX); // R10 = &lhs
-                a.mov_rr64(RCX, RAX); // RCX = shift amount
-                a.cmp_ri64(RCX, 64);
-                uint32_t j_ge64 = a.jcc_rel32(CC_AE);
-                // shift < 64: lo = (lo >> c) | (hi << (64-c)), hi = hi >> c
-                a.mov_rm64(RAX, R10, 0);
-                a.shr_cl64(RAX);
-                a.mov_rm64(RDX, R10, 8);
-                a.shr_cl64(RDX);
-                a.test_rr64(RCX, RCX);
-                uint32_t j_done1 = a.jcc_rel32(CC_E);
-                a.mov_ri64(R11, 64);
-                a.sub_rr64(R11, RCX);
-                a.mov_rr64(RCX, R11);
-                a.mov_rm64(R11, R10, 8);
-                a.shl_cl64(R11);
-                a.or_rr64(RAX, R11);
-                uint32_t j_done2 = a.jmp_rel32();
-                a.patch_branch(j_ge64, a.pos);
-                a.sub_ri64(RCX, 64);
-                a.mov_rm64(RAX, R10, 8);
-                a.shr_cl64(RAX);
-                a.xor_rr32(RDX, RDX);
-                a.patch_branch(j_done1, a.pos);
-                a.patch_branch(j_done2, a.pos);
-                int32_t s = alloc_stack(16, 16);
-                a.mov_mr64(RBP, s, RAX);
-                a.mov_mr64(RBP, s + 8, RDX);
-                a.lea(RAX, RBP, s, 16);
-                return res128;
-            }
-            // Fallback for other 128-bit ops: load low 64 bits and run 64-bit op
-            if (l128) { a.mov_rm64(RCX, RCX, 0); ltid = (lt.kind == TY_U128) ? TID_U64 : TID_I64; }
-            if (r128) { a.mov_rm64(RAX, RAX, 0); rtid = (rt.kind == TY_U128) ? TID_U64 : TID_I64; }
-            uint32_t r64 = emit_binary_op(op, ltid, rtid);
-            if (op >= TK_LT && op <= TK_NE) return r64;
-            emit_cast(r64, res128);
-            return res128;
         }
 
         // Pointer arithmetic!
@@ -5205,6 +5550,7 @@ struct FuncCompilerT {
         int sp = 0;
         uint32_t lhs_tok_s = cur.pos;
         uint32_t clause_tok_s = cur.pos;
+        uint8_t  clause_prev_op = 0;
         uint32_t lhs_ir_s  = a.pos;
         uint32_t lhs_rel_s = a.num_relocs;
         bool     lhs_ovf_s = a.overflow;
@@ -5515,7 +5861,9 @@ struct FuncCompilerT {
                             bool is_and = (cur.kind() == TK_LAND);
                             cur.pos++;
                             uint32_t j_sc = emit_branch_cond(ty_decay(*env, lhs.type_id), is_and);
+                            branch_depth++;
                             ExprVal rv = gen_binop(is_and ? 3 : 2, depth + 1);
+                            branch_depth--;
                             uint32_t j_sc2 = emit_branch_cond(ty_decay(*env, rv.type_id), is_and);
                             a.mov_ri32(RAX, is_and ? 1 : 0);
                             uint32_t j_end = a.jmp_rel32();
@@ -5548,7 +5896,8 @@ struct FuncCompilerT {
                     if (lknown) lcv = lhs_known_bool;
                     else if (!has_runtime_lhs && cur_is_imm) { lcv = cur_imm; lknown = true; }
                     else if (!has_runtime_lhs && a.try_get_single_imm(lhs_ir_s, lcv)) lknown = true;
-                    else if ((!has_runtime_lhs || is_kernel_model() || (lhs_tok_e - clause_tok_s <= 4u)) &&
+                    else if (clause_prev_op != TK_LOR &&
+                             (!has_runtime_lhs || is_kernel_model() || (lhs_tok_e - clause_tok_s <= 4u)) &&
                              if_cond_maybe_const(clause_tok_s, lhs_tok_e) &&
                              is_range_const_bool(clause_tok_s, lhs_tok_e, lcv)) lknown = true;
                     if (lknown && lcv == 0) {
@@ -5563,12 +5912,14 @@ struct FuncCompilerT {
                         lhs_known_bool = 0;
                         need_bool_norm = false;
                         clause_tok_s = cur.pos;
+                        clause_prev_op = 0;
                         continue;
                     }
                     if (lknown && lcv != 0 && !has_runtime_lhs) {
                         a.pos = lhs_ir_s; a.num_relocs = lhs_rel_s; a.overflow = lhs_ovf_s;
                         lhs_tok_s = cur.pos;
                         clause_tok_s = cur.pos;
+                        clause_prev_op = 0;
                         lhs = gen_binop(prec + 1, depth + 1);
                         lhs_known_bool = -1;
                         cur_is_imm = false;
@@ -5579,7 +5930,10 @@ struct FuncCompilerT {
                     need_bool_norm = false;
                     uint32_t j_false = emit_branch_cond(ltid, true);
                     clause_tok_s = cur.pos;
+                    clause_prev_op = TK_LAND;
+                    branch_depth++;
                     ExprVal rhs = gen_binop(prec + 1, depth + 1);
+                    branch_depth--;
                     uint32_t j_false2 = emit_branch_cond(ty_decay(*env, rhs.type_id), true);
                     a.mov_ri32(RAX, 1);
                     uint32_t j_end = a.jmp_rel32();
@@ -5602,7 +5956,8 @@ struct FuncCompilerT {
                     if (lknown) lcv = lhs_known_bool;
                     else if (!has_runtime_lhs && cur_is_imm) { lcv = cur_imm; lknown = true; }
                     else if (!has_runtime_lhs && a.try_get_single_imm(lhs_ir_s, lcv)) lknown = true;
-                    else if ((!has_runtime_lhs || is_kernel_model() || (lhs_tok_e - clause_tok_s <= 4u)) &&
+                    else if (clause_prev_op != TK_LAND &&
+                             (!has_runtime_lhs || is_kernel_model() || (lhs_tok_e - clause_tok_s <= 4u)) &&
                              if_cond_maybe_const(clause_tok_s, lhs_tok_e) &&
                              is_range_const_bool(clause_tok_s, lhs_tok_e, lcv)) lknown = true;
                     if (lknown && lcv != 0) {
@@ -5617,12 +5972,14 @@ struct FuncCompilerT {
                         lhs_known_bool = 1;
                         need_bool_norm = false;
                         clause_tok_s = cur.pos;
+                        clause_prev_op = 0;
                         continue;
                     }
                     if (lknown && lcv == 0 && !has_runtime_lhs) {
                         a.pos = lhs_ir_s; a.num_relocs = lhs_rel_s; a.overflow = lhs_ovf_s;
                         lhs_tok_s = cur.pos;
                         clause_tok_s = cur.pos;
+                        clause_prev_op = 0;
                         lhs = gen_binop(prec + 1, depth + 1);
                         lhs_known_bool = -1;
                         cur_is_imm = false;
@@ -5633,7 +5990,10 @@ struct FuncCompilerT {
                     need_bool_norm = false;
                     uint32_t j_true = emit_branch_cond(ltid, false);
                     clause_tok_s = cur.pos;
+                    clause_prev_op = TK_LOR;
+                    branch_depth++;
                     ExprVal rhs = gen_binop(prec + 1, depth + 1);
+                    branch_depth--;
                     uint32_t j_true2 = emit_branch_cond(ty_decay(*env, rhs.type_id), false);
                     a.mov_ri32(RAX, 0);
                     uint32_t j_end = a.jmp_rel32();
@@ -5764,12 +6124,17 @@ struct FuncCompilerT {
         }
 
         uint32_t j_false = emit_branch_cond(ty_decay(*env, c.type_id), true);
+        if (cur.kind() == TK_COLON) {
+            a.mark_jcc_preserve_rax(j_false); // preserve RAX value for GNU `a ?: b`
+        }
         stmt_terminated = false;
         ExprVal tv;
         if (cur.kind() == TK_COLON) {
             tv = c;
         } else {
+            branch_depth++;
             tv = gen_expr(depth + 1);
+            branch_depth--;
         }
         bool tv_term = stmt_terminated;
         uint32_t ttid = ty_decay(*env, tv.type_id);
@@ -5778,14 +6143,17 @@ struct FuncCompilerT {
         uint32_t j_end = tv_term ? UINT32_MAX : a.jmp_rel32();
         a.patch_branch(j_false, a.pos);
         stmt_terminated = false;
+        branch_depth++;
         ExprVal fv = gen_cond(depth + 1);
+        branch_depth--;
         bool fv_term = stmt_terminated;
         uint32_t ftid = ty_decay(*env, fv.type_id);
 
         uint32_t res_tid = ttid;
         if (env->types[ttid].kind == TY_VOID || env->types[ftid].kind == TY_VOID) {
             res_tid = TID_VOID;
-        } else if (ty_is_arith(env->types[ttid]) && ty_is_arith(env->types[ftid]) && ttid != ftid) {
+        } else if ((ty_is_arith(env->types[ttid]) || ty_is_int128(env->types[ttid])) &&
+                   (ty_is_arith(env->types[ftid]) || ty_is_int128(env->types[ftid])) && ttid != ftid) {
             res_tid = ty_usual_arith(*env, ttid, ftid);
             if (ftid != res_tid) emit_cast(ftid, res_tid);
             if (j_end != UINT32_MAX && ttid != res_tid) {
@@ -5837,6 +6205,9 @@ struct FuncCompilerT {
                         lt.kind != TY_FUNC && lt.kind != TY_VOID) {
                         bool was_const = (sc->locals[li].known_kind == 1);
                         int64_t old_val = sc->locals[li].enum_val;
+                        bool was_assigned = is_local_assigned((uint32_t)li);
+                        if (op != TK_ASSIGN || was_assigned) mark_local_mutated((uint32_t)li);
+                        mark_local_assigned((uint32_t)li);
                         if (sc->locals[li].known_kind == 1) const_memo_epoch++;
                         if (sc->locals[li].known_kind != 3 && sc->locals[li].known_kind != 4) sc->locals[li].known_kind = 0;
                         int32_t slot = sc->locals[li].rbp_off;
@@ -5870,6 +6241,7 @@ struct FuncCompilerT {
                                 rhs = gen_assign(depth + 1);
                             }
                             uint32_t re = cur.pos;
+                            bool became_const = false;
                             if (!ty_is_float(lt)) {
                                 int64_t rcv = 0; bool have_rc = false;
                                 if (fast_imm) { rcv = r_iv; have_rc = true; }
@@ -5888,13 +6260,15 @@ struct FuncCompilerT {
                                         else if (lt.kind == TY_U32) nv = (uint32_t)nv;
                                     }
                                     int64_t ov = is_b ? (old_val ? 1 : 0) : old_val;
-                                    if (branch_depth == 0 || (was_const && nv == ov)) {
+                                    if (!is_local_addr_taken((uint32_t)li) && (branch_depth == 0 || (was_const && nv == ov))) {
                                         sc->locals[li].known_kind = 1;
                                         sc->locals[li].enum_val   = (branch_depth == 0) ? nv : old_val;
                                         register_const_local((uint32_t)li);
+                                        became_const = true;
                                     }
                                 }
                             }
+                            if (!became_const) mark_local_mutated((uint32_t)li);
                             uint32_t rtid = ty_decay(*env, rhs.type_id);
                             emit_cast(rtid, ltid);
                             emit_store(ltid, RBP, slot);
@@ -5923,7 +6297,7 @@ struct FuncCompilerT {
                                 if ((nk == TK_SEMI || nk == TK_COMMA || nk == TK_RPAREN) &&
                                     try_emit_binary_op_imm_ni(binop, ltid, rval_f, rtid_f, res_tid_f)) {
                                     cur.pos = imm_next;
-                                    if (op == TK_AND_ASSIGN && branch_depth == 0 && rval_f == 0) {
+                                    if (op == TK_AND_ASSIGN && branch_depth == 0 && rval_f == 0 && !is_local_addr_taken((uint32_t)li)) {
                                         sc->locals[li].known_kind = 1;
                                         sc->locals[li].enum_val   = 0;
                                         register_const_local((uint32_t)li);
@@ -5953,7 +6327,7 @@ struct FuncCompilerT {
                         uint32_t rs = cur.pos;
                         ExprVal rhs = gen_assign(depth + 1);
                         uint32_t re = cur.pos;
-                        if (op == TK_AND_ASSIGN && branch_depth == 0 && !lfloat && is_kernel_model()) {
+                        if (op == TK_AND_ASSIGN && branch_depth == 0 && !lfloat && is_kernel_model() && !is_local_addr_taken((uint32_t)li)) {
                             int64_t rcv = 0;
                             if (is_range_const_bool(rs, re, rcv) && rcv == 0) {
                                 sc->locals[li].known_kind = 1;
@@ -5979,6 +6353,7 @@ struct FuncCompilerT {
         uint32_t save_code = a.pos;
         uint32_t save_rel  = a.num_relocs;
         bool     save_ovf  = a.overflow;
+        int32_t  save_fu   = frame_used, save_mfu = max_frame_used;
 
         ExprVal lhs = gen_binop(1, depth + 1);
         if (cur.kind() == TK_QUEST) lhs = gen_cond_tail(lhs, save_pos, save_code, save_rel, save_ovf, depth);
@@ -6003,6 +6378,8 @@ struct FuncCompilerT {
             cur.pos = save_pos;
             a.pos = save_code;
             a.num_relocs = save_rel;
+            frame_used = save_fu;
+            max_frame_used = save_mfu;
             lv = gen_addr(depth + 1);
             if (prof) { prof->clk_assign_rw += (gpu_wall_clock64() - pt_rw0); prof->cnt_assign_rw++; }
         }
@@ -6799,7 +7176,7 @@ struct FuncCompilerT {
                 if (fk_after == TK_SEMI) {
                     const TypeRec& vt = env->types[ftid];
                     int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
-                    add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
+                    add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1, false);
                     cur.pos = fp + 2u;
                     return;
                 }
@@ -6997,6 +7374,7 @@ struct FuncCompilerT {
                         if (ssec >= SEC_FIRST_CUSTOM && env->cdata_items) {
                             uint32_t ci = atomicAdd(&env->num_cdata_items, 1u);
                             if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, doff, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
+                            else tu_record_overflow(*env, 4u);
                         }
                         add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 1);
                         bool deferred_init = false;
@@ -7044,6 +7422,7 @@ struct FuncCompilerT {
                         if (ssec >= SEC_FIRST_CUSTOM && env->cdata_items) {
                             uint32_t ci = atomicAdd(&env->num_cdata_items, 1u);
                             if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, UINT32_MAX, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
+                            else tu_record_overflow(*env, 4u);
                         }
                         add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 1);
                     }
@@ -7144,7 +7523,7 @@ struct FuncCompilerT {
                         }
                         }
                     }
-                    add_local(nh, no, nl, decl_tid, slot, 0, l_kval, l_kk, l_ksym);
+                    add_local(nh, no, nl, decl_tid, slot, 0, l_kval, l_kk, l_ksym, has_init);
                     if (has_init) {
                         bool fast_init_done = false;
                         if (!ty_is_agg(vt) && vt.kind != TY_ARRAY && cur.kind() != TK_LBRACE) {
@@ -7176,6 +7555,18 @@ struct FuncCompilerT {
             if (!cur.match(TK_COMMA)) break;
         }
         cur.match(TK_SEMI);
+    }
+
+    // Map 1/2/4/8-byte struct/union register operands (`"r"`, `"=r"`, `"+r"`) to integer types of identical width
+    __device__ __forceinline__ uint32_t asm_reg_scalar_tid(uint32_t tid) const {
+        const TypeRec& t = env->types[tid];
+        if (ty_is_agg(t)) {
+            if (t.size == 1) return TID_U8;
+            if (t.size == 2) return TID_U16;
+            if (t.size == 4) return TID_U32;
+            if (t.size == 8) return TID_U64;
+        }
+        return tid;
     }
 
     // ---- Full GNU Extended Inline Assembly (`asm` / `asm volatile` / `asm goto`) ----
@@ -7345,12 +7736,16 @@ struct FuncCompilerT {
                         if (!cur.match(TK_COMMA)) break;
                     }
                     // Evaluate all tied inputs first into temp slots, then store to outputs (safe for swaps!)
+                    int32_t f_before_empty_asm = frame_used;
+                    bool any_empty_op_alloc = false;
                     int32_t val_slot[8] = {};
                     uint32_t in_tid[8] = {};
                     for (int oi = 0; oi < n_out; oi++) {
                         if (!has_tied[oi]) continue;
                         cur.pos = in_s[oi]; cur.end = in_e[oi];
+                        int32_t f_pre = frame_used;
                         ExprVal iv = gen_assign(depth + 1);
+                        if (frame_used != f_pre) any_empty_op_alloc = true;
                         in_tid[oi] = ty_decay(*env, iv.type_id);
                         val_slot[oi] = alloc_stack(8, 8);
                         a.mov_mr64(RBP, val_slot[oi], RAX);
@@ -7358,13 +7753,16 @@ struct FuncCompilerT {
                     for (int oi = 0; oi < n_out; oi++) {
                         if (!has_tied[oi]) continue;
                         cur.pos = out_s[oi]; cur.end = out_e[oi];
+                        int32_t f_pre = frame_used;
                         ExprVal lv = gen_addr(depth + 1);
+                        if (frame_used != f_pre) any_empty_op_alloc = true;
                         a.push(RAX);
                         a.mov_rm64(RAX, RBP, val_slot[oi]);
                         emit_cast(in_tid[oi], lv.type_id);
                         a.pop(RCX);
                         emit_store(lv.type_id, RCX, 0, lv.addr_space);
                     }
+                    if (!any_empty_op_alloc && frame_used > f_before_empty_asm) frame_used = f_before_empty_asm;
                 }
             }
             a.asm_barrier();
@@ -7716,6 +8114,8 @@ struct FuncCompilerT {
         }
 
         // 4. Evaluate all C operand expressions into dedicated stack temp slots (ZERO reg collisions!)
+        int32_t f_before_asm = frame_used;
+        bool any_op_alloc = false;
         for (int i = 0; i < n_ops; i++) {
             AsmOp& op = ops[i];
             if (op.kind == 6 || op.is_reg_var || op.expr_s >= op.expr_e) continue;
@@ -7725,14 +8125,18 @@ struct FuncCompilerT {
                 if (op.kind == 2) {
                     // Direct global mem symbol — just infer type size + addr_space
                     uint32_t sa = a.pos, sr = a.num_relocs; bool sov = a.overflow;
+                    int32_t sfu = frame_used, smfu = max_frame_used;
                     ExprVal v = gen_addr(depth + 1);
                     a.pos = sa; a.num_relocs = sr; a.overflow = sov;
+                    frame_used = sfu; max_frame_used = smfu;
                     op.expr_tid = v.type_id;
                     op.addr_space = v.addr_space;
                     uint32_t sz = env->types[v.type_id].size;
                     op.size_bytes = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? (uint8_t)sz : 8;
                 } else {
+                    int32_t f_pre = frame_used;
                     ExprVal lv = gen_addr(depth + 1);
+                    if (frame_used != f_pre) any_op_alloc = true;
                     op.expr_tid = lv.type_id;
                     op.addr_space = lv.addr_space;
                     uint32_t sz = env->types[lv.type_id].size;
@@ -7745,14 +8149,18 @@ struct FuncCompilerT {
                         a.mov_mr64(RBP, op.val_slot, RAX);
                     } else if (op.is_rw && op.kind == 0) {
                         // "+r": load current value into val_slot!
-                        emit_load(lv.type_id, RAX, 0, lv.addr_space);
+                        emit_load(asm_reg_scalar_tid(lv.type_id), RAX, 0, lv.addr_space);
                         a.mov_mr64(RBP, op.val_slot, RAX);
                     }
                 }
             } else {
                 if (op.kind == 0) {
+                    int32_t f_pre = frame_used;
                     ExprVal iv = gen_assign(depth + 1);
+                    if (frame_used != f_pre) any_op_alloc = true;
                     uint32_t dt = ty_decay(*env, iv.type_id);
+                    uint32_t stid = asm_reg_scalar_tid(dt);
+                    if (stid != dt) emit_load(stid, RAX, 0, iv.addr_space);
                     op.expr_tid = dt;
                     uint32_t sz = env->types[dt].size;
                     op.size_bytes = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? (uint8_t)sz : 8;
@@ -7765,7 +8173,9 @@ struct FuncCompilerT {
                         a.mov_mr64(RBP, op.val_slot, RAX);
                     }
                 } else if (op.kind == 1) {
+                    int32_t f_pre = frame_used;
                     ExprVal lv = gen_addr(depth + 1);
+                    if (frame_used != f_pre) any_op_alloc = true;
                     op.expr_tid = lv.type_id;
                     op.addr_space = lv.addr_space;
                     uint32_t sz = env->types[lv.type_id].size;
@@ -7774,8 +8184,10 @@ struct FuncCompilerT {
                     a.mov_mr64(RBP, op.val_slot, RAX);
                 } else if (op.kind == 2) {
                     uint32_t sa = a.pos, sr = a.num_relocs; bool sov = a.overflow;
+                    int32_t sfu = frame_used, smfu = max_frame_used;
                     ExprVal v = gen_addr(depth + 1);
                     a.pos = sa; a.num_relocs = sr; a.overflow = sov;
+                    frame_used = sfu; max_frame_used = smfu;
                     op.expr_tid = env->syms[op.sym_id].type_id;
                     op.addr_space = v.addr_space;
                     uint32_t sz = env->types[op.expr_tid].size;
@@ -7785,6 +8197,7 @@ struct FuncCompilerT {
         }
 
         // 5. Save any callee-saved registers used or clobbered by this asm block into [rbp - slot] (RSP untouched!)
+        int32_t f_after_ops = frame_used;
         static const uint8_t CALLEE_R[5] = {RBX, R12, R13, R14, R15};
         uint32_t touch_mask = used_regs | clobber_mask;
         int32_t csave_slot[5] = {0, 0, 0, 0, 0};
@@ -8320,9 +8733,12 @@ struct FuncCompilerT {
             if (op.is_output && (op.kind == 0 || op.kind == 5) && op.addr_slot != 0) {
                 a.mov_rm64(RAX, RBP, op.val_slot);
                 a.mov_rm64(RCX, RBP, op.addr_slot);
-                emit_store(op.expr_tid, RCX, 0, op.addr_space);
+                emit_store(asm_reg_scalar_tid(op.expr_tid), RCX, 0, op.addr_space);
             }
         }
+
+        int32_t asm_reclaim = any_op_alloc ? f_after_ops : f_before_asm;
+        if (frame_used > asm_reclaim) frame_used = asm_reclaim;
 
         cur = saved_cur;
         cur.pos = after_semi;
@@ -8406,6 +8822,24 @@ struct FuncCompilerT {
         return true;
     }
 
+    // Convert case constant expression value to the promoted type of the controlling switch expression (C99 §6.8.4.2)
+    __device__ __forceinline__ int64_t norm_switch_case_val(int64_t cv, uint32_t etid) const {
+        const TypeRec& et = env->types[etid];
+        switch (et.kind) {
+            case TY_BOOL: return (cv != 0) ? 1LL : 0LL;
+            case TY_I8:   return (int64_t)(int8_t)cv;
+            case TY_U8:   return (int64_t)(uint8_t)cv;
+            case TY_I16:  return (int64_t)(int16_t)cv;
+            case TY_U16:  return (int64_t)(uint16_t)cv;
+            case TY_I32:  return (int64_t)(int32_t)cv;
+            case TY_U32:  return (int64_t)(uint32_t)cv;
+            case TY_ENUM:
+                if (et.size <= 4) return et.is_unsigned ? (int64_t)(uint32_t)cv : (int64_t)(int32_t)cv;
+                return cv;
+            default:      return cv;
+        }
+    }
+
     // Outlined `switch (expr) stmt` handler (keeps gen_stmt compact in L1I!)
     __device__ __noinline__ void gen_stmt_switch(int depth) {
         cur.pos++;
@@ -8422,6 +8856,7 @@ struct FuncCompilerT {
                 uint32_t match_pos = UINT32_MAX, def_pos = UINT32_MAX;
                 uint32_t p = body_lbrace + 1;
                 int bdep = 0;
+                bool ambig = false;
                 while (p < body_rbrace) {
                     uint8_t tk = cur.kinds[p];
                     if (tk == TK_LBRACE) { bdep++; p++; continue; }
@@ -8432,7 +8867,15 @@ struct FuncCompilerT {
                         int64_t cv_hi = cv;
                         if (cc.match(TK_ELLIPSIS)) cv_hi = parse_const_expr(cc, *env, 0);
                         cc.match(TK_COLON);
-                        if (sw_val >= cv && sw_val <= cv_hi && match_pos == UINT32_MAX) match_pos = cc.pos;
+                        bool exact_m = (sw_val >= cv && sw_val <= cv_hi);
+                        if ((sw_val < 0 || sw_val > 0x7fffffffLL || cv < 0 || cv > 0x7fffffffLL || cv_hi < 0 || cv_hi > 0x7fffffffLL) && !exact_m) {
+                            if (((uint32_t)sw_val >= (uint32_t)cv && (uint32_t)sw_val <= (uint32_t)cv_hi) ||
+                                ((int32_t)sw_val >= (int32_t)cv && (int32_t)sw_val <= (int32_t)cv_hi)) {
+                                ambig = true;
+                                break;
+                            }
+                        }
+                        if (exact_m && match_pos == UINT32_MAX) match_pos = cc.pos;
                         p = cc.pos;
                         continue;
                     }
@@ -8444,47 +8887,49 @@ struct FuncCompilerT {
                     }
                     p++;
                 }
-                uint32_t pick = (match_pos != UINT32_MAX) ? match_pos : def_pos;
-                uint32_t b_start = num_breaks;
-                if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
-                if (pick != UINT32_MAX) {
-                    TokCursor saved = cur;
-                    cur.pos = pick;
-                    cur.end = body_rbrace;
-                    push_scope();
-                    bool broke = false;
-                    while (cur.pos < cur.end && !broke) {
-                        uint8_t nk = cur.kind();
-                        if (nk == TK_CASE || nk == TK_DEFAULT) {
-                            if (num_breaks > b_start) { broke = true; break; }
-                            if (nk == TK_CASE) {
-                                cur.pos++; parse_const_expr(cur, *env, 0);
-                                if (cur.match(TK_ELLIPSIS)) parse_const_expr(cur, *env, 0);
-                                cur.match(TK_COLON);
-                            } else { cur.pos++; cur.match(TK_COLON); }
-                            continue;
+                if (!ambig) {
+                    uint32_t pick = (match_pos != UINT32_MAX) ? match_pos : def_pos;
+                    uint32_t b_start = num_breaks;
+                    if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
+                    if (pick != UINT32_MAX) {
+                        TokCursor saved = cur;
+                        cur.pos = pick;
+                        cur.end = body_rbrace;
+                        push_scope();
+                        bool broke = false;
+                        while (cur.pos < cur.end && !broke) {
+                            uint8_t nk = cur.kind();
+                            if (nk == TK_CASE || nk == TK_DEFAULT) {
+                                if (num_breaks > b_start) { broke = true; break; }
+                                if (nk == TK_CASE) {
+                                    cur.pos++; parse_const_expr(cur, *env, 0);
+                                    if (cur.match(TK_ELLIPSIS)) parse_const_expr(cur, *env, 0);
+                                    cur.match(TK_COLON);
+                                } else { cur.pos++; cur.match(TK_COLON); }
+                                continue;
+                            }
+                            if (nk == TK_BREAK) { cur.pos++; cur.match(TK_SEMI); broke = true; break; }
+                            uint32_t bf = cur.pos;
+                            uint32_t r_before = num_rets;
+                            if (is_local_or_global_type_start()) gen_local_decl(depth + 1);
+                            else gen_stmt(depth + 1);
+                            if (num_breaks > b_start || num_rets > r_before) {
+                                uint8_t after_k = cur.kind();
+                                if (after_k == TK_CASE || after_k == TK_DEFAULT || after_k == TK_RBRACE) { broke = true; break; }
+                            }
+                            if (cur.pos == bf) cur.pos++;
                         }
-                        if (nk == TK_BREAK) { cur.pos++; cur.match(TK_SEMI); broke = true; break; }
-                        uint32_t bf = cur.pos;
-                        uint32_t r_before = num_rets;
-                        if (is_local_or_global_type_start()) gen_local_decl(depth + 1);
-                        else gen_stmt(depth + 1);
-                        if (num_breaks > b_start || num_rets > r_before) {
-                            uint8_t after_k = cur.kind();
-                            if (after_k == TK_CASE || after_k == TK_DEFAULT || after_k == TK_RBRACE) { broke = true; break; }
-                        }
-                        if (cur.pos == bf) cur.pos++;
+                        pop_scope();
+                        cur = saved;
                     }
-                    pop_scope();
-                    cur = saved;
+                    if (loop_depth > 0) loop_depth--;
+                    uint32_t exit_pos = a.pos;
+                    for (uint32_t bi = b_start; bi < num_breaks; bi++) a.patch_branch(sc->break_patches[bi], exit_pos);
+                    num_breaks = b_start;
+                    cur.pos = (body_rbrace < cur.end) ? (body_rbrace + 1) : cur.end;
+                    stmt_terminated = false;
+                    return;
                 }
-                if (loop_depth > 0) loop_depth--;
-                uint32_t exit_pos = a.pos;
-                for (uint32_t bi = b_start; bi < num_breaks; bi++) a.patch_branch(sc->break_patches[bi], exit_pos);
-                num_breaks = b_start;
-                cur.pos = (body_rbrace < cur.end) ? (body_rbrace + 1) : cur.end;
-                stmt_terminated = false;
-                return;
             }
             cur.pos = save_lp;
         }
@@ -8508,7 +8953,11 @@ struct FuncCompilerT {
         cur.match(TK_RPAREN);
         uint32_t etid = ty_int_promote(*env, ty_decay(*env, ev.type_id));
         emit_cast(ev.type_id, etid);
+        if (env->types[etid].kind == TY_U32) a.mov_rr32(RAX, RAX);
+        else if (env->types[etid].kind == TY_I32) a.movsxd_rr(RAX, RAX);
+        int32_t f_before_sw = frame_used;
         int32_t slot = alloc_stack(8, 8);
+        int32_t f_after_sw_slot = frame_used;
         a.mov_mr64(RBP, slot, RAX);
 
         uint32_t j_disp = a.jmp_rel32();
@@ -8617,6 +9066,7 @@ struct FuncCompilerT {
         if (j_after_body != UINT32_MAX) a.patch_branch(j_after_body, exit_pos);
         for (uint32_t i = b_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], exit_pos);
         num_breaks = b_start;
+        if (frame_used == f_after_sw_slot) frame_used = f_before_sw;
         stmt_terminated = false;
     }
 
@@ -8737,14 +9187,14 @@ struct FuncCompilerT {
         // Labels (`ident:`), `case expr [ ... expr2 ]:`, and `default:`
         // Handled iteratively so 200 stacked `case` labels in FFmpeg/Linux use ZERO recursion stack!
         if ((k == TK_IDENT && cur.kind(1) == TK_COLON) || k == TK_CASE || k == TK_DEFAULT) {
-            invalidate_mutated_locals(cur.pos, cur.end);
+            invalidate_const_locals_at_label(cur.pos, cur.end);
             while (cur.pos < cur.end) {
                 uint8_t lk = cur.kind();
                 if (lk == TK_IDENT && cur.kind(1) == TK_COLON) {
                     emit_label_def(cur.tok_val(), cur.tok_off(), cur.tok_len());
-                    // A label may be a backward goto target: invalidate ONLY locals mutated after this label!
-                    invalidate_mutated_locals(cur.pos, cur.end);
+                    // A label may be a backward or forward goto target: invalidate locals mutated before or after this label!
                     cur.pos += 2;
+                    invalidate_const_locals_at_label(cur.pos, cur.end);
                     continue;
                 }
                 if (lk == TK_CASE) {
@@ -8757,7 +9207,9 @@ struct FuncCompilerT {
                         if (val_hi - val > 256) val_hi = val + 256;
                     }
                     cur.match(TK_COLON);
-                    if (sw_has_excl && switch_depth == sw_excl_depth && val == val_hi && val == sw_excl_val &&
+                    if (sw_has_excl && switch_depth == sw_excl_depth && switch_depth > 0 && val == val_hi &&
+                        norm_switch_case_val(val, sc->switches[switch_depth - 1].expr_tid) ==
+                        norm_switch_case_val(sw_excl_val, sc->switches[switch_depth - 1].expr_tid) &&
                         cur.kind() != TK_CASE && cur.kind() != TK_DEFAULT) {
                         uint32_t sp = cur.pos, sb = 0u;
                         while (sp < cur.end) {
@@ -8775,8 +9227,9 @@ struct FuncCompilerT {
                         }
                     }
                     if (switch_depth > 0) {
+                        uint32_t sw_etid = sc->switches[switch_depth - 1].expr_tid;
                         for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
-                            sc->cases[num_cases++] = {cv, a.pos, 0};
+                            sc->cases[num_cases++] = {norm_switch_case_val(cv, sw_etid), a.pos, 0};
                             sc->switches[switch_depth - 1].case_count++;
                         }
                     }
@@ -8935,6 +9388,14 @@ struct FuncCompilerT {
                                 gen_expr(depth + 1);
                                 cur.match(TK_RPAREN);
                                 cur.pos = after_cond;
+                                if (if_mrg_active) {
+                                    for (uint32_t i = 0; i < if_mrg_n; i++) {
+                                        if (sc->locals[i].known_kind <= 1u && sc->if_pre_kk[i] <= 1u) {
+                                            sc->if_pre_kk[i] = sc->locals[i].known_kind;
+                                            sc->if_pre_val[i] = sc->locals[i].enum_val;
+                                        }
+                                    }
+                                }
                             }
                             if (cval != 0) {
                                 if (if_mrg_active) stmt_terminated = false;
@@ -9013,6 +9474,7 @@ struct FuncCompilerT {
                 if (!fast_if) {
                     uint32_t cond_ir_s = a.pos, cond_rel_s = a.num_relocs;
                     bool cond_ovf_s = a.overflow;
+                    int32_t cond_fu_s = frame_used, cond_mfu_s = max_frame_used;
                     ExprVal cv = gen_expr(depth + 1);
                     cur.match(TK_RPAREN);
                     int64_t icval = 0;
@@ -9039,6 +9501,8 @@ struct FuncCompilerT {
                             a.pos = cond_ir_s;
                             a.num_relocs = cond_rel_s;
                             a.overflow = cond_ovf_s;
+                            frame_used = cond_fu_s;
+                            max_frame_used = cond_mfu_s;
                             if (icval != 0) {
                                 if (if_mrg_active) stmt_terminated = false;
                                 gen_stmt(depth + 1);
@@ -9078,6 +9542,17 @@ struct FuncCompilerT {
                         }
                     }
                     j_else = emit_branch_cond(ty_decay(*env, cv.type_id), true);
+                }
+                if (if_mrg_active) {
+                    // Sync if_pre with mutations made while evaluating an `else if` condition
+                    // (e.g. `else if ((x = foo()) != 0)`) so restore_pre() for the subsequent
+                    // `else` or fall-through never resurrects a stale pre-condition constant.
+                    for (uint32_t i = 0; i < if_mrg_n; i++) {
+                        if (sc->locals[i].known_kind <= 1u && sc->if_pre_kk[i] <= 1u) {
+                            sc->if_pre_kk[i] = sc->locals[i].known_kind;
+                            sc->if_pre_val[i] = sc->locals[i].enum_val;
+                        }
+                    }
                 }
                 maybe_begin_if_merge();
                 if (!if_mrg_active) branch_depth++;
@@ -9180,7 +9655,9 @@ struct FuncCompilerT {
                 const_local_bloom = 0ULL;
                 for (uint32_t i = 0; i < if_mrg_n; i++) {
                     if (sc->locals[i].known_kind <= 1u && sc->if_pre_kk[i] <= 1u) {
-                        if (!if_mrg_poison && if_mrg_has_mrg && sc->if_mrg_kk[i] == 1u) {
+                        if (is_local_addr_taken(i)) {
+                            if (sc->locals[i].known_kind == 1u) sc->locals[i].known_kind = 0u;
+                        } else if (!if_mrg_poison && if_mrg_has_mrg && sc->if_mrg_kk[i] == 1u) {
                             sc->locals[i].known_kind = 1u;
                             sc->locals[i].enum_val = sc->if_mrg_val[i];
                         } else if (can_keep_untouched && sc->if_pre_kk[i] == 1u && !(poison_touched & (1ULL << i))) {
@@ -9264,6 +9741,7 @@ struct FuncCompilerT {
                 cur.match(TK_LPAREN);
                 uint32_t c_ir_s = a.pos, c_rel_s = a.num_relocs;
                 bool c_ovf_s = a.overflow;
+                int32_t c_fu_s = frame_used, c_mfu_s = max_frame_used;
                 ExprVal cv = gen_expr(depth + 1);
                 cur.match(TK_RPAREN);
                 cur.match(TK_SEMI);
@@ -9273,6 +9751,8 @@ struct FuncCompilerT {
                     a.pos = c_ir_s;
                     a.num_relocs = c_rel_s;
                     a.overflow = c_ovf_s;
+                    frame_used = c_fu_s;
+                    max_frame_used = c_mfu_s;
                     if (cv_imm != 0) {
                         uint32_t j_back = a.jmp_rel32();
                         a.patch_branch(j_back, loop_top);
@@ -9611,11 +10091,16 @@ struct FuncCompilerT {
                 uint32_t ltid = sc->locals[li].type_id;
                 uint8_t ltk = env->types[ltid].kind;
                 if (ltk == TY_I32 || ltk == TY_U32 || ltk == TY_I64 || ltk == TY_U64) {
+                    mark_local_mutated((uint32_t)li);
                     if (sc->locals[li].known_kind == 1) const_memo_epoch++;
                     sc->locals[li].known_kind = 0;
                     int32_t slot = sc->locals[li].rbp_off;
                     emit_load(ltid, RBP, slot);
-                    if (opk == TK_INC) a.add_ri64(RAX, 1); else a.sub_ri64(RAX, 1);
+                    if (ltk == TY_I32 || ltk == TY_U32) {
+                        if (opk == TK_INC) a.add_ri32(RAX, 1); else a.sub_ri32(RAX, 1);
+                    } else {
+                        if (opk == TK_INC) a.add_ri64(RAX, 1); else a.sub_ri64(RAX, 1);
+                    }
                     emit_store(ltid, RBP, slot);
                     cur.pos += 3u;
                     stmt_terminated = false;
@@ -9652,6 +10137,11 @@ struct FuncCompilerT {
         has_any_cleanup = false;
         num_const_locals = 0;
         const_local_bloom = 0ULL;
+        for (uint32_t w = 0; w < (FC_MAX_LOCALS / 64u); w++) {
+            sc->local_mutated[w] = 0ULL;
+            sc->local_assigned[w] = 0ULL;
+            sc->local_addr_taken[w] = 0ULL;
+        }
         const_local_gen = 1;
         last_inval_gen = 0;
         last_inval_end = 0;
@@ -9666,6 +10156,7 @@ struct FuncCompilerT {
         neq_const_val = 0LL;
         sw_excl_val = 0LL;
         in_if_merge = false;
+        in_addr_of = 0;
         if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
         if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
         if (!field_cache_ptr) { field_cache_ptr = sc->field_cache; field_cache_mask = 63u; }
@@ -9946,6 +10437,12 @@ struct FuncCompilerT {
         }
         uint32_t ncl = (num_const_locals < 64u) ? num_const_locals : 64u;
         for (uint32_t i = 0; i < ncl; i++) pd.snap_const_local_list[i] = sc->const_local_list[i];
+        uint32_t nw = (num_locals + 63u) >> 6;
+        for (uint32_t w = 0; w < nw; w++) {
+            pd.snap_local_mutated[w] = sc->local_mutated[w];
+            pd.snap_local_assigned[w] = sc->local_assigned[w];
+            pd.snap_local_addr_taken[w] = sc->local_addr_taken[w];
+        }
     }
 
     __device__ __noinline__ void compile_par_chunk(const ParFuncDesc& pd, ParChunkResult& res) {
@@ -10025,6 +10522,17 @@ struct FuncCompilerT {
             uint16_t li = pd.snap_const_local_list[i];
             sc->const_local_list[i] = li;
             if (li < num_locals) const_local_bloom |= (1ULL << (sc->locals[li].name_hash & 63u));
+        }
+        for (uint32_t w = 0; w < (FC_MAX_LOCALS / 64u); w++) {
+            sc->local_mutated[w] = 0ULL;
+            sc->local_assigned[w] = 0ULL;
+            sc->local_addr_taken[w] = 0ULL;
+        }
+        uint32_t nw = (num_locals + 63u) >> 6;
+        for (uint32_t w = 0; w < nw; w++) {
+            sc->local_mutated[w] = pd.snap_local_mutated[w];
+            sc->local_assigned[w] = pd.snap_local_assigned[w];
+            sc->local_addr_taken[w] = pd.snap_local_addr_taken[w];
         }
 
         res.num_exits   = 0;
@@ -10137,8 +10645,15 @@ struct FuncCompilerT {
         // the parallel split so Phase 2 falls back cleanly to sequential compilation.
         if (pd.mode == PAR_SEQ && !par_chunk_abort) {
             for (uint32_t i = 0; i < pd.snap_num_locals; i++) {
+                bool snap_mut  = (((pd.snap_local_mutated[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL);
+                bool snap_asgn = (((pd.snap_local_assigned[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL);
+                bool snap_addr = (((pd.snap_local_addr_taken[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL);
                 if (sc->locals[i].known_kind != pd.snap_locals[i].known_kind ||
-                    (sc->locals[i].known_kind == 1 && sc->locals[i].enum_val != pd.snap_locals[i].enum_val)) {
+                    is_local_addr_taken(i) != snap_addr ||
+                    (sc->locals[i].known_kind == 1 &&
+                     (sc->locals[i].enum_val != pd.snap_locals[i].enum_val ||
+                      is_local_mutated(i) != snap_mut ||
+                      is_local_assigned(i) != snap_asgn))) {
                     par_chunk_abort = true;
                     break;
                 }

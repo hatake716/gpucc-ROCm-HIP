@@ -59,6 +59,10 @@
 
 ## 最新の主な更新内容
 
+- **Linux 7.4 実機カーネル互換性修正＆Arch D IR ピープホール最適化 (`src/arch_d.cu`, `src/gpu_decl_pass.cuh`, `src/gpu_func_codegen.cuh`, `src/gpu_ir.cuh`, `src/gpu_preprocess.cuh`, `src/gpu_x86_enc.cuh`, `tests/kernel_features_test.c`)**:
+  - NixOS 実機（Radeon RX 7800 XT ×2 / `7.4.0-ringo4-gpucc`）起動検証で見つかったコード生成バグを解消しました：`hidinput_configure_usage` 大型ローカルフレーム解放によるカーネルスタックオーバーフロー修正、`efi_partition` 等に向けたループ・`goto` 境界での定数伝播無効化と `u32` ラップアラウンド／構造体渡し修正、`pmdp_establish` のインライン asm 小型構造体レジスタ渡し修正、`nft_verdict_init` の `unsigned` 負値 `case` 分岐修正、静的初期化子の重複リロケーション統合、および `-Werror=unused-parameter` 等への構文・プリプロセッサ互換修正。
+  - Arch D IR オプティマイザ（`opt_regalloc_warp`）を拡張しました：`has_asm` 関数への Step 1 ピープホール安全適用（Step 2 レジスタ割付前の `has_asm || has_setjmp` ガード維持）、`IR_CLABEL` 分岐先保護（`asm goto` 含む）、2 のべき乗 `IMUL_RRI64`→`IR_SHL_I64` 変換、`PUSH RAX; <rhs>; POP RCX` 汎用除去、Step 1D `TEST_RR64/32` 統合（GNU 三項演算子 `a ?: b` 用の `mark_jcc_preserve_rax` bit 1 ガード付き）、Step 1E 構造体オフセット畳み込み（`ADD_RI64 + LOAD`）、Step 3F レジスタコピー付きロード畳み込み（`MOV RAX, reg; LOAD [RAX+d]`）。
+  - 実機 RX 7800 XT 上の `7.4.0-ringo4-gpucc` ハイブリッドカーネル検証にて、`vmlinux` サイズ **`111,003,248 B` → `90,059,456 B` (`-18.9%`)**・`bzImage` **`20,972,544 B` → `18,523,136 B` (`-11.7%`)**・QEMU/KVM **`2.738 s` (`DMESG_ERRORS=0`)**・実機ブート（`kernel 633 ms`）とブート後 ROCm/HIP 実行を確認しています。
 - **RDNA3 ISA (`gfx1101`) 正確性・スピル抑制・デーモン VRAM 管理 (`src/gpu_compat.cuh`, `src/arch_d.cu`, `src/gpu_parse_lean.cuh`, `src/main.cu`, `src/gpucc_client.c`)**:
   - AMD RDNA3 ISA リファレンス（Sec. 8.3 / 16.5）に基づき `s_dcache_inv` 直後へ `s_waitcnt lgkmcnt(0)` を追加し、SMEM 無効化完了を保証しました。
   - `S_GETREG_B32`（`HW_ID1 = 23`）から `SE_ID[20:18] | SA_ID[16] | WGP_ID[13:10]` を直接抽出する `gpu_get_smid()`（Sec. 3.4.8）、64-bit リアルタイムクロック `gpu_wall_clock64()` と 20-bit `SHADER_CYCLES` マスク差分 `gpu_cycle_delta()`（Sec. 3.4.10）、7-bit `S_SLEEP`（`SIMM16` 最大 `127`, Sec. 5.1 / 16.5）へ対応しました。

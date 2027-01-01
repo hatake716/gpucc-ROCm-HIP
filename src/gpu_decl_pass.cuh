@@ -104,7 +104,7 @@ struct DeclScratch {
     uint32_t           cur_tu_id;
     uint32_t           is_hdr_only;
     FieldRec           field_stack[2048];
-    FuncParamRec       param_stack[256];
+    FuncParamRec       param_stack[512];
 
     __device__ __forceinline__ void init(
         DeferredFuncDecl* def = nullptr,
@@ -114,7 +114,7 @@ struct DeclScratch {
         field_sp             = 0;
         param_sp             = 0;
         pbuf                 = param_stack;
-        param_cap            = 256;
+        param_cap            = 512;
         fbuf                 = field_stack;
         field_cap            = 2048;
         deferred_arr         = def;
@@ -389,6 +389,8 @@ __device__ __forceinline__ void tu_upsert_cdata_item(
     }
     if (env.num_cdata_items < env.max_cdata_items) {
         env.cdata_items[env.num_cdata_items++] = {sid, doff, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+    } else {
+        tu_record_overflow(env, 4u);
     }
 }
 
@@ -618,7 +620,7 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
         case TK_RESTRICT: case TK_STATIC: case TK_EXTERN: case TK_TYPEDEF: case TK_AUTO:
         case TK_REGISTER: case TK_INLINE: case TK_ATTRIBUTE: case TK_EXTENSION:
         case TK_TYPEOF: case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD:
-        case TK_BUILTIN_VA_LIST: case TK_INT128: case TK_FLOAT32: case TK_FLOAT64:
+        case TK_BUILTIN_VA_LIST: case TK_INT128: case TK_UINT128: case TK_FLOAT32: case TK_FLOAT64:
         case TK_FLOAT32X: case TK_FLOAT64X: case TK_COMPLEX:
             return true;
         case TK_IDENT: {
@@ -923,10 +925,10 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                         if (dsh->deferred_arr) {
                             uint32_t didx = (uint32_t)env.syms[sid].val;
                             const DeferredFuncDecl& df = dsh->deferred_arr[didx];
-                            FuncParamRec local_fp[24];
+                            FuncParamRec local_fp[160];
                             DeclScratchHdr fdsh{};
                             fdsh.pbuf         = dsh->pbuf ? dsh->pbuf : local_fp;
-                            fdsh.param_cap    = dsh->pbuf ? dsh->param_cap : 24u;
+                            fdsh.param_cap    = dsh->pbuf ? dsh->param_cap : 160u;
                             fdsh.param_sp     = dsh->pbuf ? dsh->param_sp : 0u;
                             fdsh.fbuf         = dsh->fbuf;
                             fdsh.field_cap    = dsh->field_cap;
@@ -1094,6 +1096,7 @@ struct ConstEval {
     const LocalTypedefTable* ltabs = nullptr;
     bool       failed = false;
     bool       strict_ice = false;
+    bool       no_const_locals = false;
     uint8_t    last_ct = 0; // 0=I32, 1=U32, 2=I64, 3=U64
 
     __device__ static __forceinline__ uint8_t ce_int_lit_ct(uint64_t uv, uint16_t fl) {
@@ -1333,7 +1336,7 @@ struct ConstEval {
                     int32_t li = ltabs->find_local_var(cur.src, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
                     if (li >= 0) {
                         if (ltabs->locals[li].kind == 3 || ltabs->locals[li].kind == 2 ||
-                            (!strict_ice && ltabs->locals[li].kind == 0 && ltabs->locals[li].known_kind == 1)) continue;
+                            (!strict_ice && !no_const_locals && ltabs->locals[li].kind == 0 && ltabs->locals[li].known_kind == 1)) continue;
                         return false;
                     }
                 }
@@ -1446,6 +1449,7 @@ struct ConstEval {
             TokCursor ec{cur.ts, arg_s, arg_e, cur.dscr};
             ConstEval cev{ec, env, depth + 1, ltabs};
             cev.strict_ice = strict_ice;
+            cev.no_const_locals = no_const_locals;
             *out_val = cev.eval_cond();
             if (ec.pos != arg_e || cev.failed) return false;
         }
@@ -1513,7 +1517,7 @@ struct ConstEval {
             if (ltabs) {
                 int32_t li = ltabs->find_local_var(cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len());
                 if (li >= 0 && (ltabs->locals[li].kind == 3 ||
-                    (!strict_ice && ltabs->locals[li].kind == 0 && ltabs->locals[li].known_kind == 1))) {
+                    (!strict_ice && !no_const_locals && ltabs->locals[li].kind == 0 && ltabs->locals[li].known_kind == 1))) {
                     cur.pos++;
                     int64_t ev = ltabs->locals[li].enum_val;
                     last_ct = ce_enum_ct(ev);
@@ -1575,6 +1579,7 @@ struct ConstEval {
                 cur.match(TK_RPAREN);
                 int64_t v = eval_unary();
                 const TypeRec& t = env.types[cast_tid];
+                if (t.kind == TY_I128 || t.kind == TY_U128) { failed = true; return 0; }
                 if (t.kind == TY_BOOL)      { last_ct = 0; return v != 0 ? 1 : 0; }
                 if (t.kind == TY_I8)        { last_ct = 0; return (int8_t)v; }
                 if (t.kind == TY_U8)        { last_ct = 0; return (uint8_t)v; }
@@ -1822,6 +1827,7 @@ struct ConstEval {
                 TokCursor bcur{cur.ts, bs, be, cur.dscr};
                 ConstEval bev{bcur, env, depth + 1, ltabs};
                 bev.strict_ice = strict_ice;
+                bev.no_const_locals = no_const_locals;
                 int64_t v = bev.eval_cond();
                 last_ct = bev.last_ct;
                 if (bev.failed) failed = true;
@@ -3391,7 +3397,7 @@ __device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint3
         uint8_t k = __ldg(kinds + q);
         if (k == TK_RPAREN) return has_b;
         if (k == TK_VOID || k == TK_BOOL || k == TK_CHAR_KW || k == TK_SHORT || k == TK_INT_KW ||
-            k == TK_LONG || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_INT128 || k == TK_SIGNED || k == TK_UNSIGNED) {
+            k == TK_LONG || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_INT128 || k == TK_UINT128 || k == TK_SIGNED || k == TK_UNSIGNED) {
             has_b = true; continue;
         }
         if (k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT || k == TK_STAR) continue;
@@ -3829,6 +3835,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_SIGNED:   has_signed = true; pos++; continue;
             case TK_UNSIGNED: has_unsigned = true; pos++; continue;
             case TK_INT128:   has_int128 = true; pos++; continue;
+            case TK_UINT128:  has_int128 = true; has_unsigned = true; pos++; continue;
             case TK_BUILTIN_VA_LIST: custom_tid = TID_VA_LIST; pos++; continue;
             case TK_STRUCT:
             case TK_UNION: {
@@ -4069,9 +4076,9 @@ static __device__ __noinline__ uint32_t parse_declarator(
             sf.kind = 2;
             DeclScratchHdr* ds = (DeclScratchHdr*)cur.dscr;
             uint32_t pmark = ds ? ds->param_sp : 0;
-            uint32_t pcap_tot = ds ? (ds->param_cap ? ds->param_cap : (ds->is_hdr_only ? 0u : 256u)) : 0u;
+            uint32_t pcap_tot = ds ? (ds->param_cap ? ds->param_cap : (ds->is_hdr_only ? 0u : 512u)) : 0u;
             uint32_t pcap  = (ds && pmark < pcap_tot) ? (pcap_tot - pmark) : 0u;
-            uint32_t max_lp = (pcap < 32u) ? pcap : 32u;
+            uint32_t max_lp = (pcap < 128u) ? pcap : 128u;
             FuncParamRec* pbase_ptr = ds ? (ds->pbuf ? ds->pbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->param_stack)) : nullptr;
             FuncParamRec* lp = pbase_ptr ? (pbase_ptr + pmark) : nullptr;
             if (ds) ds->param_sp = pmark + max_lp;
@@ -4713,6 +4720,8 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
         if (ridx < env.max_data_relocs) {
             uint8_t rtype = (t.size == 8) ? R_X86_64_64 : R_X86_64_32S;
             env.data_relocs[ridx] = {data_off, v.reloc_target, (int32_t)v.ival, rtype, v.reloc_tkind, target_sec, 0};
+        } else {
+            tu_record_overflow(env, 16u);
         }
         for (uint32_t i = 0; i < t.size; i++) dst[i] = 0;
         return;
@@ -4730,6 +4739,29 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
         if (t.kind == TY_BOOL) u = (u != 0) ? 1 : 0;
         for (uint32_t i = 0; i < t.size && i < 8; i++) dst[i] = (uint8_t)((u >> (i * 8)) & 0xFF);
     }
+}
+
+__device__ inline void clear_data_relocs_range(
+    TuEnv& env, uint8_t target_sec, uint32_t off_lo, uint32_t off_hi, uint32_t dr_start)
+{
+    if (dr_start == UINT32_MAX) return;
+    uint32_t cur_ndr = (env.num_data_relocs < env.max_data_relocs) ? env.num_data_relocs : env.max_data_relocs;
+    for (uint32_t k = dr_start; k < cur_ndr; k++) {
+        RelocRec& rr = env.data_relocs[k];
+        if (rr.src_sec == target_sec && rr.type != 0u && rr.offset >= off_lo && rr.offset < off_hi) {
+            rr.type = 0u;
+        }
+    }
+}
+
+__device__ inline void clear_data_range_and_relocs(
+    TuEnv& env, uint8_t target_sec, uint32_t off_lo, uint32_t off_hi, uint32_t dr_start)
+{
+    uint32_t dcap = 0;
+    uint8_t* dbase = tu_sec_buf(env, target_sec, dcap);
+    uint32_t lim = (off_hi < dcap) ? off_hi : dcap;
+    for (uint32_t p = off_lo; p < lim; p++) dbase[p] = 0;
+    clear_data_relocs_range(env, target_sec, off_lo, off_hi, dr_start);
 }
 
 static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs, uint32_t dr_overwrite_start) {
@@ -4786,6 +4818,9 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
             uint8_t ak = sc.kind();
             if (str_ok && (ak == TK_COMMA || ak == TK_RBRACE || ak == TK_SEMI || ak == TK_EOF)) {
                 uint32_t after_pos = sc.pos;
+                if (dr_overwrite_start != UINT32_MAX && t.size > 0) {
+                    clear_data_range_and_relocs(env, target_sec, data_off, data_off + t.size, dr_overwrite_start);
+                }
                 uint32_t dcap = 0;
                 uint8_t* dbase = tu_sec_buf(env, target_sec, dcap);
                 cur.pos = str_start;
@@ -4844,6 +4879,9 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
     };
 
     if (cur.kind() == TK_LBRACE) {
+        if (dr_overwrite_start != UINT32_MAX && !ty_is_scalar(t) && t.size > 0) {
+            clear_data_range_and_relocs(env, target_sec, data_off, data_off + t.size, dr_overwrite_start);
+        }
         uint32_t lbrace_pos = cur.pos;
         uint32_t rbrace_end = (cur.ts->d_match && cur.ts->d_match[lbrace_pos] != UINT32_MAX && cur.ts->d_match[lbrace_pos] < cur.end)
                               ? (cur.ts->d_match[lbrace_pos] + 1) : UINT32_MAX;
@@ -5015,9 +5053,9 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                 if (idx < t.array_len || !t.is_complete) {
                     uint32_t eoff = data_off + idx * esz;
                     uint32_t elem_dr_ov = (arr_overwrite || idx < max_idx_written) ? arr_dr_start : UINT32_MAX;
-                    if (elem_is_int && try_fast_int(eoff, t.base)) {
+                    if (elem_dr_ov == UINT32_MAX && elem_is_int && try_fast_int(eoff, t.base)) {
                         // Zero-recursion fast path for integer tables (dcadata.c, on2avcdata.c, aactab.c)!
-                    } else if (elem_is_flat_struct && cur.kind() == TK_LBRACE && cur.kind(1) != TK_DOT) {
+                    } else if (elem_dr_ov == UINT32_MAX && elem_is_flat_struct && cur.kind() == TK_LBRACE && cur.kind(1) != TK_DOT) {
                         // Zero-recursion fast path for flat integer struct tables (hqxvlc.c 30K {a,b,c} elements!)
                         uint32_t save_p = cur.pos;
                         cur.pos++;
@@ -5050,6 +5088,9 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                 if (!cur.match(TK_COMMA)) break;
             }
         } else if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
+            uint32_t struct_dr_start = (dr_overwrite_start != UINT32_MAX) ? dr_overwrite_start : env.num_data_relocs;
+            bool     struct_overwrite = (dr_overwrite_start != UINT32_MAX);
+            uint32_t max_off_written = 0u;
             uint32_t fidx = 0;
             while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
                 if (cur.kind() == TK_DOT) {
@@ -5095,18 +5136,22 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                             } else break;
                         }
                         cur.match(TK_ASSIGN);
+                        uint32_t rel_off = (cur_off >= data_off) ? (cur_off - data_off) : 0u;
+                        uint32_t fsz = env.types[cur_tid].size ? env.types[cur_tid].size : 1u;
+                        uint32_t fov = (struct_overwrite || t.kind == TY_UNION || rel_off < max_off_written) ? struct_dr_start : UINT32_MAX;
                         if (bw > 0) {
+                            if (fov != UINT32_MAX) clear_data_relocs_range(env, target_sec, cur_off, cur_off + fsz, fov);
                             GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
                             uint64_t mask = (bw >= 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
                             uint64_t bits = ((uint64_t)v.ival & mask) << bo;
-                            uint32_t fsz = env.types[cur_tid].size;
                             uint32_t dcap = 0;
                             uint8_t* dbase = tu_sec_buf(env, target_sec, dcap);
                             for (uint32_t b = 0; b < fsz && cur_off + b < dcap; b++)
                                 dbase[cur_off + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
                         } else {
-                            emit_global_init(cur, env, cur_off, cur_tid, depth + 1, target_sec, ltabs, dr_overwrite_start);
+                            emit_global_init(cur, env, cur_off, cur_tid, depth + 1, target_sec, ltabs, fov);
                         }
+                        if (t.kind != TY_UNION && rel_off + fsz > max_off_written) max_off_written = rel_off + fsz;
                         if (!cur.match(TK_COMMA)) break;
                         continue;
                     }
@@ -5114,19 +5159,22 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                 }
                 if (fidx < t.members_count) {
                     const FieldRec& f = env.fields[t.members_start + fidx];
+                    uint32_t fsz = env.types[f.type_id].size ? env.types[f.type_id].size : 1u;
+                    uint32_t fov = (struct_overwrite || t.kind == TY_UNION || f.offset < max_off_written) ? struct_dr_start : UINT32_MAX;
                     if (f.bit_width > 0) {
+                        if (fov != UINT32_MAX) clear_data_relocs_range(env, target_sec, data_off + f.offset, data_off + f.offset + fsz, fov);
                         GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
                         uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
                         uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
-                        uint32_t fsz = env.types[f.type_id].size;
                         uint32_t dcap = 0;
                         uint8_t* dbase = tu_sec_buf(env, target_sec, dcap);
                         for (uint32_t b = 0; b < fsz && data_off + f.offset + b < dcap; b++) {
                             dbase[data_off + f.offset + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
                         }
-                    } else if (!try_fast_int(data_off + f.offset, f.type_id)) {
-                        emit_global_init(cur, env, data_off + f.offset, f.type_id, depth + 1, target_sec, ltabs, dr_overwrite_start);
+                    } else if (fov != UINT32_MAX || !try_fast_int(data_off + f.offset, f.type_id)) {
+                        emit_global_init(cur, env, data_off + f.offset, f.type_id, depth + 1, target_sec, ltabs, fov);
                     }
+                    if (t.kind != TY_UNION && f.offset + fsz > max_off_written) max_off_written = f.offset + fsz;
                     fidx++;
                 } else {
                     if (cur.kind() == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE);
@@ -5967,9 +6015,13 @@ __device__ inline void run_tu_decl_pass_dev(
                         env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
                         env.syms[sid].section = vsec;
                         env.syms[sid].is_defined = 1;
-                        if (vsec >= SEC_FIRST_CUSTOM && env.cdata_items && env.num_cdata_items < env.max_cdata_items) {
+                        if (vsec >= SEC_FIRST_CUSTOM) {
                             env.syms[sid].val = 0;
-                            env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+                            if (env.cdata_items && env.num_cdata_items < env.max_cdata_items) {
+                                env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+                            } else {
+                                tu_record_overflow(env, 4u);
+                            }
                         } else if (vsec == SEC_DATA) {
                             env.syms[sid].val = (int64_t)tu_alloc_data(env, sz, al);
                         } else if (vsec == SEC_RODATA) {
@@ -6028,6 +6080,7 @@ struct WarpDeclSmem {
     uint32_t st_doff, st_sz, st_al, st_lbrace, st_rbrace;
     uint32_t gs_fidx, gs_nfields, gs_fstart, gs_end_rb;
     uint32_t gs_cur_lb, gs_cur_rb, gs_cur_foff, gs_cur_ftid;
+    uint32_t gs_dr_start, gs_max_off, gs_cur_fov;
     uint16_t st_flags, st_align_ov, st_dflags;
     uint8_t  state, st_vsec, st_in_decl_list, st_is_incomp, st_tried_expr, st_skip_defer, gs_pure_lit, pad0;
     DeclAttrInfo st_base_attr;
@@ -6791,6 +6844,8 @@ static __device__ __noinline__ void warp_exec_str_ptr_array(
             if (my_ro + w < env.rodata_cap) env.rodata[my_ro + w] = 0;
             if (my_rel < env.max_data_relocs) {
                 env.data_relocs[my_rel] = {doff + my_elem * 8u, my_ro, 0, R_X86_64_64, REL_RODATA, vsec, 0};
+            } else {
+                tu_record_overflow(env, 16u);
             }
         }
         ro_cur   += __shfl_sync(0xFFFFFFFFu, pfx, 31);
@@ -6893,162 +6948,188 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
         return;
     }
 
-    uint32_t p = lbrace + 1u;
-    while (p < rbrace && ok) {
-        uint32_t batch_n = 0u;
-        uint32_t cur_es  = p;
+    // Two-pass loop: pass 0 validates EVERY element across ALL batches with ZERO mutations;
+    // pass 1 commits writes/relocs only if pass 0 passed completely!
+    for (int pass = 0; pass < 2 && ok; pass++) {
+        uint32_t p = lbrace + 1u;
+        int64_t prev_max_idx = -1LL;
         int cur_pd = 0;
-        while (p < rbrace && batch_n < 32u) {
-            uint32_t pos = p + lane;
-            bool in_r = (pos < rbrace);
-            uint8_t k0 = in_r ? __ldg(kinds + pos) : TK_EOF;
-            int delta = in_r ? ((k0 == TK_LPAREN || k0 == TK_LBRACK) ? 1 :
-                                ((k0 == TK_RPAREN || k0 == TK_RBRACK) ? -1 : 0)) : 0;
-            int pfx = delta;
-            #pragma unroll
-            for (int off = 1; off < 32; off <<= 1) {
-                int v = __shfl_up_sync(0xFFFFFFFFu, pfx, off);
-                if ((int)lane >= off) pfx += v;
-            }
-            int pd = cur_pd + pfx;
-            if (__ballot_sync(0xFFFFFFFFu, in_r && pd < 0) != 0u) { ok = 0u; break; }
-            uint32_t cmask = __ballot_sync(0xFFFFFFFFu, in_r && pd == 0 && k0 == TK_COMMA);
-            uint32_t adv = 32u;
-            if (cmask != 0u) {
-                uint32_t rem = cmask;
-                while (rem != 0u && batch_n < 32u) {
-                    int b = __ffs(rem) - 1;
-                    rem &= rem - 1u;
-                    uint32_t cpos = p + (uint32_t)b;
-                    if (cpos > cur_es) {
-                        if (lane == 0) { ws.elem_s[batch_n] = cur_es; ws.elem_e[batch_n] = cpos; }
-                        batch_n++;
+        while (p < rbrace && ok) {
+            uint32_t batch_n = 0u;
+            uint32_t cur_es  = p;
+            cur_pd = 0;
+            while (p < rbrace && batch_n < 32u) {
+                uint32_t pos = p + lane;
+                bool in_r = (pos < rbrace);
+                uint8_t k0 = in_r ? __ldg(kinds + pos) : TK_EOF;
+                int delta = in_r ? ((k0 == TK_LPAREN || k0 == TK_LBRACK) ? 1 :
+                                    ((k0 == TK_RPAREN || k0 == TK_RBRACK) ? -1 : 0)) : 0;
+                int pfx = delta;
+                #pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    int v = __shfl_up_sync(0xFFFFFFFFu, pfx, off);
+                    if ((int)lane >= off) pfx += v;
+                }
+                int pd = cur_pd + pfx;
+                if (__ballot_sync(0xFFFFFFFFu, in_r && pd < 0) != 0u) { ok = 0u; break; }
+                uint32_t cmask = __ballot_sync(0xFFFFFFFFu, in_r && pd == 0 && k0 == TK_COMMA);
+                uint32_t adv = 32u;
+                if (cmask != 0u) {
+                    uint32_t rem = cmask;
+                    while (rem != 0u && batch_n < 32u) {
+                        int b = __ffs(rem) - 1;
+                        rem &= rem - 1u;
+                        uint32_t cpos = p + (uint32_t)b;
+                        if (cpos > cur_es) {
+                            if (lane == 0) { ws.elem_s[batch_n] = cur_es; ws.elem_e[batch_n] = cpos; }
+                            batch_n++;
+                        }
+                        cur_es = cpos + 1u;
+                        if (batch_n == 32u) { adv = (uint32_t)b + 1u; cur_pd = 0; break; }
                     }
-                    cur_es = cpos + 1u;
-                    if (batch_n == 32u) { adv = (uint32_t)b + 1u; cur_pd = 0; break; }
+                }
+                if (batch_n < 32u) {
+                    cur_pd = __shfl_sync(0xFFFFFFFFu, pd, 31);
+                    p += 32u;
+                    if (p >= rbrace) {
+                        if (cur_es < rbrace) {
+                            if (lane == 0) { ws.elem_s[batch_n] = cur_es; ws.elem_e[batch_n] = rbrace; }
+                            batch_n++;
+                        }
+                        p = rbrace;
+                    }
+                } else {
+                    p += adv;
                 }
             }
-            if (batch_n < 32u) {
-                cur_pd = __shfl_sync(0xFFFFFFFFu, pd, 31);
-                p += 32u;
-                if (p >= rbrace) {
-                    if (cur_es < rbrace) {
-                        if (lane == 0) { ws.elem_s[batch_n] = cur_es; ws.elem_e[batch_n] = rbrace; }
-                        batch_n++;
-                    }
-                    p = rbrace;
-                }
-            } else {
-                p += adv;
+            if (!ok) break;
+            if (batch_n == 0u) {
+                if (cur_pd != 0) ok = 0u;
+                break;
             }
-        }
-        if (!ok || batch_n == 0u) break;
-        __syncwarp();
+            if (p >= rbrace && cur_pd != 0) { ok = 0u; break; }
+            __syncwarp();
 
-        // All 32 lanes IN PARALLEL evaluate `[idx_expr] = val_expr`!
-        bool lane_ok = true;
-        uint32_t my_idx = UINT32_MAX;
-        uint32_t my_vs = 0u, my_ee = 0u;
-        int64_t my_val = 0;
-        if (lane < batch_n) {
-            uint32_t es = ws.elem_s[lane];
-            uint32_t ee = ws.elem_e[lane];
-            my_ee = ee;
-            if (es >= ee || __ldg(kinds + es) != TK_LBRACK) {
-                lane_ok = false;
-            } else {
-                uint32_t q = es + 1u;
-                int brd = 1;
-                while (q < ee && brd > 0) {
-                    uint8_t qk = __ldg(kinds + q);
-                    if (qk == TK_LBRACK) brd++;
-                    else if (qk == TK_RBRACK) brd--;
-                    if (brd > 0) q++;
-                }
-                if (brd != 0 || q + 2u >= ee || __ldg(kinds + q + 1u) != TK_ASSIGN) {
+            // All 32 lanes IN PARALLEL evaluate `[idx_expr] = val_expr`!
+            bool lane_ok = true;
+            uint32_t my_idx = UINT32_MAX;
+            uint32_t my_vs = 0u, my_ee = 0u;
+            int64_t my_val = 0;
+            if (lane < batch_n) {
+                uint32_t es = ws.elem_s[lane];
+                uint32_t ee = ws.elem_e[lane];
+                my_ee = ee;
+                if (es >= ee || __ldg(kinds + es) != TK_LBRACK) {
                     lane_ok = false;
                 } else {
-                    DeclScratchHdr dsh{};
-                    dsh.deferred_arr = all_deferred;
-                    dsh.is_hdr_only  = 1u;
-                    TokCursor ic{&ts, es + 1u, q, all_deferred ? &dsh : nullptr};
-                    ConstEval icev{ic, env, 1, nullptr};
-                    int64_t iv = 0;
-                    if (!icev.try_fast_eval_int_const(iv, false) || ic.pos != q) {
-                        ic.pos = es + 1u;
-                        iv = icev.eval_cond();
-                        if (ic.pos != q) lane_ok = false;
+                    uint32_t q = es + 1u;
+                    int brd = 1;
+                    while (q < ee && brd > 0) {
+                        uint8_t qk = __ldg(kinds + q);
+                        if (qk == TK_LBRACK) brd++;
+                        else if (qk == TK_RBRACK) brd--;
+                        if (brd > 0) q++;
                     }
-                    if (lane_ok && (iv < 0 || iv >= 1000000LL)) lane_ok = false;
-                    if (lane_ok) {
-                        my_idx = (uint32_t)iv;
-                        my_vs  = q + 2u;
-                        if (submode == 0u) {
-                            TokCursor vc{&ts, my_vs, ee, all_deferred ? &dsh : nullptr};
-                            ConstEval vcev{vc, env, 1, nullptr};
-                            if (!vcev.try_fast_eval_int_const(my_val, false) || vc.pos != ee) {
-                                vc.pos = my_vs;
-                                my_val = vcev.eval_cond();
-                                if (vc.pos != ee) lane_ok = false;
-                            }
-                        } else {
-                            // Verify every token in [my_vs, ee) is TK_STR (or single 0 for char* NULL)!
-                            uint8_t vk0 = __ldg(kinds + my_vs);
-                            if (vk0 == TK_STR) {
-                                for (uint32_t tp = my_vs + 1u; tp < ee; tp++) {
-                                    if (__ldg(kinds + tp) != TK_STR) { lane_ok = false; break; }
+                    if (brd != 0 || q + 2u >= ee || __ldg(kinds + q + 1u) != TK_ASSIGN) {
+                        lane_ok = false;
+                    } else {
+                        DeclScratchHdr dsh{};
+                        dsh.deferred_arr = all_deferred;
+                        dsh.is_hdr_only  = 1u;
+                        TokCursor ic{&ts, es + 1u, q, all_deferred ? &dsh : nullptr};
+                        ConstEval icev{ic, env, 1, nullptr};
+                        int64_t iv = 0;
+                        if (!icev.try_fast_eval_int_const(iv, false) || ic.pos != q) {
+                            ic.pos = es + 1u;
+                            iv = icev.eval_cond();
+                            if (ic.pos != q) lane_ok = false;
+                        }
+                        if (lane_ok && (iv < 0 || iv >= 1000000LL)) lane_ok = false;
+                        if (lane_ok) {
+                            my_idx = (uint32_t)iv;
+                            my_vs  = q + 2u;
+                            if (submode == 0u) {
+                                TokCursor vc{&ts, my_vs, ee, all_deferred ? &dsh : nullptr};
+                                ConstEval vcev{vc, env, 1, nullptr};
+                                if (!vcev.try_fast_eval_int_const(my_val, false) || vc.pos != ee) {
+                                    vc.pos = my_vs;
+                                    my_val = vcev.eval_cond();
+                                    if (vc.pos != ee) lane_ok = false;
                                 }
-                            } else if (!(submode == 1u && my_vs + 1u == ee && vk0 == TK_INT && __ldg(ts.d_val + my_vs) == 0ULL)) {
-                                lane_ok = false;
+                            } else {
+                                // Verify every token in [my_vs, ee) is TK_STR (or single 0 for char* NULL)!
+                                uint8_t vk0 = __ldg(kinds + my_vs);
+                                if (vk0 == TK_STR) {
+                                    for (uint32_t tp = my_vs + 1u; tp < ee; tp++) {
+                                        if (__ldg(kinds + tp) != TK_STR) { lane_ok = false; break; }
+                                    }
+                                } else if (!(submode == 1u && my_vs + 1u == ee && vk0 == TK_INT && __ldg(ts.d_val + my_vs) == 0ULL)) {
+                                    lane_ok = false;
+                                }
                             }
                         }
                     }
                 }
+                ws.fb_ntok[lane] = my_idx;
             }
-            ws.fb_ntok[lane] = my_idx;
-        }
-        if (__ballot_sync(0xFFFFFFFFu, !lane_ok) != 0u) { ok = 0u; break; }
-        __syncwarp();
-        // Check intra-batch duplicate index (preserves C99 last-write-wins!)
-        bool has_dup = false;
-        if (lane < batch_n) {
-            for (uint32_t j = 0; j < lane; j++) {
-                if (ws.fb_ntok[j] == my_idx) { has_dup = true; break; }
-            }
-        }
-        if (__ballot_sync(0xFFFFFFFFu, has_dup) != 0u) { ok = 0u; break; }
-
-        // Commit writes IN PARALLEL across all 32 lanes!
-        if (lane < batch_n && my_idx < alen) {
-            if (submode == 0u) {
-                warp_store_numeric_val(dbase, dcap, doff + my_idx * esz, ekind, esz, false, (uint64_t)my_val, false);
-            } else if (submode == 2u) {
-                // `char[N]` inline string copy
-                uint32_t eoff = doff + my_idx * esz;
-                uint32_t w = 0u;
-                for (uint32_t tp = my_vs; tp < my_ee; tp++) {
-                    const char* s = ts.d_src + __ldg(ts.d_off + tp);
-                    uint32_t l = __ldg(ts.d_len + tp);
-                    uint32_t i = (__ldg(ts.d_flags + tp) & TF_WIDE) ? 2u : 1u;
-                    uint32_t e = (l > 0u) ? (l - 1u) : 0u;
-                    while (i < e) {
-                        int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
-                        if (w < esz && eoff + w < dcap) dbase[eoff + w] = (uint8_t)ch;
-                        w++;
+            if (pass == 0) {
+                if (__ballot_sync(0xFFFFFFFFu, !lane_ok) != 0u) { ok = 0u; break; }
+                __syncwarp();
+                // Check intra-batch duplicate index (preserves C99 last-write-wins!)
+                bool has_dup = false;
+                if (lane < batch_n) {
+                    for (uint32_t j = 0; j < lane; j++) {
+                        if (ws.fb_ntok[j] == my_idx) { has_dup = true; break; }
                     }
                 }
-            } else if (__ldg(kinds + my_vs) == TK_STR) {
-                // `char*` rodata string + REL_RODATA reloc
-                TokCursor sc{&ts, my_vs, my_ee, nullptr};
-                uint32_t slen = 0u;
-                uint32_t ro_off = emit_string_to_rodata(sc, env, slen);
-                uint32_t ridx = atomicAdd(&env.num_data_relocs, 1u);
-                if (ridx < env.max_data_relocs) {
-                    env.data_relocs[ridx] = {doff + my_idx * 8u, ro_off, 0, R_X86_64_64, REL_RODATA, vsec, 0};
+                if (__ballot_sync(0xFFFFFFFFu, has_dup) != 0u) { ok = 0u; break; }
+                // For submode == 1u (relocation-emitting char* array), disallow cross-batch overwrites too
+                if (submode == 1u) {
+                    bool cross_dup = (lane < batch_n && (int64_t)my_idx <= prev_max_idx);
+                    if (__ballot_sync(0xFFFFFFFFu, cross_dup) != 0u) { ok = 0u; break; }
+                    int64_t bmax = (lane < batch_n) ? (int64_t)my_idx : -1LL;
+                    for (int off = 16; off > 0; off >>= 1) {
+                        int64_t other = __shfl_xor_sync(0xFFFFFFFFu, bmax, off);
+                        if (other > bmax) bmax = other;
+                    }
+                    if (bmax > prev_max_idx) prev_max_idx = bmax;
+                }
+            } else {
+                // Commit writes IN PARALLEL across all 32 lanes (all batches validated in pass 0)!
+                if (lane < batch_n && my_idx < alen) {
+                    if (submode == 0u) {
+                        warp_store_numeric_val(dbase, dcap, doff + my_idx * esz, ekind, esz, false, (uint64_t)my_val, false);
+                    } else if (submode == 2u) {
+                        // `char[N]` inline string copy
+                        uint32_t eoff = doff + my_idx * esz;
+                        uint32_t w = 0u;
+                        for (uint32_t tp = my_vs; tp < my_ee; tp++) {
+                            const char* s = ts.d_src + __ldg(ts.d_off + tp);
+                            uint32_t l = __ldg(ts.d_len + tp);
+                            uint32_t i = (__ldg(ts.d_flags + tp) & TF_WIDE) ? 2u : 1u;
+                            uint32_t e = (l > 0u) ? (l - 1u) : 0u;
+                            while (i < e) {
+                                int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
+                                if (w < esz && eoff + w < dcap) dbase[eoff + w] = (uint8_t)ch;
+                                w++;
+                            }
+                        }
+                    } else if (__ldg(kinds + my_vs) == TK_STR) {
+                        // `char*` rodata string + REL_RODATA reloc
+                        TokCursor sc{&ts, my_vs, my_ee, nullptr};
+                        uint32_t slen = 0u;
+                        uint32_t ro_off = emit_string_to_rodata(sc, env, slen);
+                        uint32_t ridx = atomicAdd(&env.num_data_relocs, 1u);
+                        if (ridx < env.max_data_relocs) {
+                            env.data_relocs[ridx] = {doff + my_idx * 8u, ro_off, 0, R_X86_64_64, REL_RODATA, vsec, 0};
+                        } else {
+                            tu_record_overflow(env, 16u);
+                        }
+                    }
                 }
             }
+            __syncwarp();
         }
-        __syncwarp();
     }
     if (lane == 0) ws.out_ok = ok;
 }
@@ -7453,6 +7534,8 @@ static __device__ __noinline__ void warp_exec_sym_ptr_array(
                 uint32_t my_rel = base_rel + rel_cur + __popc(rmask & below);
                 if (my_rel < env.max_data_relocs) {
                     env.data_relocs[my_rel] = {doff + my_idx * 8u, (uint32_t)my_sid, 0, R_X86_64_64, REL_SYM, vsec, 0};
+                } else {
+                    tu_record_overflow(env, 16u);
                 }
                 if (!(env.syms[my_sid].is_referenced & 1u)) env.syms[my_sid].is_referenced |= 1u;
             }
@@ -7707,6 +7790,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
             ws.st_lbrace = di.lbrace; ws.st_rbrace = di.rbrace;
             ws.gs_fidx = 0u; ws.gs_nfields = vt.members_count; ws.gs_fstart = vt.members_start;
             ws.gs_end_rb = di.rbrace; ws.gs_pure_lit = 1u;
+            ws.gs_dr_start = env.num_data_relocs; ws.gs_max_off = 0u; ws.gs_cur_fov = UINT32_MAX;
             ws.p0 = di.lbrace + 1u; // cursor pos
             ws.cmd = 0u;
         }
@@ -7731,15 +7815,17 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                                 cur.pos += 3u;
                             } else {
                                 ws.gs_pure_lit = 0u;
+                                clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff, ws.st_doff + env.types[ws.st_decl_tid].size, ws.gs_dr_start);
                                 cur.pos = ws.st_lbrace;
-                                emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec);
+                                emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec, nullptr, ws.gs_dr_start);
                                 cur.pos = ws.gs_end_rb;
                                 break;
                             }
                         } else {
                             ws.gs_pure_lit = 0u;
+                            clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff, ws.st_doff + env.types[ws.st_decl_tid].size, ws.gs_dr_start);
                             cur.pos = ws.st_lbrace;
-                            emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec);
+                            emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec, nullptr, ws.gs_dr_start);
                             cur.pos = ws.gs_end_rb;
                             break;
                         }
@@ -7747,6 +7833,8 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                     if (ws.gs_fidx >= ws.gs_nfields) break;
                     const FieldRec& f = env.fields[ws.gs_fstart + ws.gs_fidx];
                     const TypeRec& ft = env.types[f.type_id];
+                    uint32_t fsz = ft.size ? ft.size : 1u;
+                    uint32_t fov = (f.offset < ws.gs_max_off) ? ws.gs_dr_start : UINT32_MAX;
                     uint32_t flb = cur.pos;
                     uint32_t frb = (cur.kind() == TK_LBRACE && ts.d_match && ts.d_match[flb] != UINT32_MAX && ts.d_match[flb] < ws.gs_end_rb)
                                    ? ts.d_match[flb] : UINT32_MAX;
@@ -7754,6 +7842,9 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                         const TypeRec& et = env.types[ft.base];
                         if ((ty_is_int(et) || ty_is_float(et)) &&
                             (et.size == 1 || et.size == 2 || et.size == 4 || et.size == 8 || et.size == 16)) {
+                            if (fov != UINT32_MAX) clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff + f.offset, ws.st_doff + f.offset + fsz, fov);
+                            ws.gs_cur_fov = fov;
+                            if (f.offset + fsz > ws.gs_max_off) ws.gs_max_off = f.offset + fsz;
                             ws.gs_cur_lb = flb; ws.gs_cur_rb = frb;
                             ws.gs_cur_foff = ws.st_doff + f.offset; ws.gs_cur_ftid = f.type_id;
                             ws.cmd = 1u; ws.p0 = flb; ws.p1 = frb; ws.p2 = ws.gs_cur_foff;
@@ -7765,6 +7856,9 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                             const TypeRec& st2 = env.types[et.base];
                             if ((ty_is_int(st2) || ty_is_float(st2)) &&
                                 (st2.size == 1 || st2.size == 2 || st2.size == 4 || st2.size == 8)) {
+                                if (fov != UINT32_MAX) clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff + f.offset, ws.st_doff + f.offset + fsz, fov);
+                                ws.gs_cur_fov = fov;
+                                if (f.offset + fsz > ws.gs_max_off) ws.gs_max_off = f.offset + fsz;
                                 ws.gs_cur_lb = flb; ws.gs_cur_rb = frb;
                                 ws.gs_cur_foff = ws.st_doff + f.offset; ws.gs_cur_ftid = f.type_id;
                                 ws.cmd = 2u; ws.is_2d = 1u; ws.nfields = et.array_len; ws.fsz[0] = (uint8_t)st2.size;
@@ -7777,7 +7871,8 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                         }
                     }
                     ws.gs_pure_lit = 0u;
-                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec, nullptr, fov);
+                    if (f.offset + fsz > ws.gs_max_off) ws.gs_max_off = f.offset + fsz;
                     ws.gs_fidx++;
                     if (!cur.match(TK_COMMA)) break;
                 }
@@ -7794,7 +7889,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                 } else {
                     ws.gs_pure_lit = 0u;
                     cur.pos = ws.gs_cur_lb;
-                    emit_global_init(cur, env, ws.gs_cur_foff, ws.gs_cur_ftid, 1, ws.st_vsec);
+                    emit_global_init(cur, env, ws.gs_cur_foff, ws.gs_cur_ftid, 1, ws.st_vsec, nullptr, ws.gs_cur_fov);
                 }
                 ws.gs_fidx++;
                 if (!cur.match(TK_COMMA)) cur.pos = ws.gs_end_rb;
@@ -8358,6 +8453,7 @@ __device__ inline bool try_exec_fast_typedef_dev(
         if (pk == TK_INT_KW) { hi = true; p++; continue; }
         if (pk == TK_LONG) { lc++; p++; continue; }
         if (pk == TK_INT128) { h128 = true; p++; continue; }
+        if (pk == TK_UINT128) { h128 = true; hu = true; p++; continue; }
         if (pk == TK_FLOAT_KW || pk == TK_FLOAT32) { hf = true; p++; continue; }
         if (pk == TK_DOUBLE || pk == TK_FLOAT64 || pk == TK_FLOAT32X) { hd = true; p++; continue; }
         if (pk == TK_FLOAT64X) { hd = true; lc = 1; p++; continue; }
@@ -9290,7 +9386,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
                              k0 == TK_SHORT || k0 == TK_INT_KW || k0 == TK_LONG || k0 == TK_FLOAT_KW ||
                              k0 == TK_DOUBLE || k0 == TK_FLOAT32 || k0 == TK_FLOAT64 || k0 == TK_FLOAT32X ||
                              k0 == TK_FLOAT64X || k0 == TK_SIGNED || k0 == TK_UNSIGNED || k0 == TK_STRUCT ||
-                             k0 == TK_UNION || k0 == TK_ENUM || k0 == TK_TYPEOF || k0 == TK_INT128 ||
+                             k0 == TK_UNION || k0 == TK_ENUM || k0 == TK_TYPEOF || k0 == TK_INT128 || k0 == TK_UINT128 ||
                              k0 == TK_BUILTIN_VA_LIST || (k0 == TK_IDENT && fn_name_tok != UINT32_MAX && pos < fn_name_tok));
                 if (__ballot_sync(0xFFFFFFFFu, is_t) != 0u) has_type_bn = true;
             }
@@ -9644,12 +9740,12 @@ static __device__ __noinline__ void run_deferred_func_decl_slow(
     FuncJob* my_jobs,
     DeferredFuncDecl* all_deferred = nullptr)
 {
-    FuncParamRec local_p[24];
+    FuncParamRec local_p[160];
     DeclScratchHdr dsh{};
     dsh.field_sp     = 0;
     dsh.param_sp     = 0;
     dsh.pbuf         = local_p;
-    dsh.param_cap    = 24u;
+    dsh.param_cap    = 160u;
     dsh.deferred_arr = all_deferred;
     dsh.is_hdr_only  = 1u;
     TokCursor cur{&ts, df.start_pos, df.end_pos, &dsh};
@@ -10392,7 +10488,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                                  k0 == TK_SHORT || k0 == TK_INT_KW || k0 == TK_LONG || k0 == TK_FLOAT_KW ||
                                  k0 == TK_DOUBLE || k0 == TK_FLOAT32 || k0 == TK_FLOAT64 || k0 == TK_FLOAT32X ||
                                  k0 == TK_FLOAT64X || k0 == TK_SIGNED || k0 == TK_UNSIGNED || k0 == TK_STRUCT ||
-                                 k0 == TK_UNION || k0 == TK_ENUM || k0 == TK_TYPEOF || k0 == TK_INT128 ||
+                                 k0 == TK_UNION || k0 == TK_ENUM || k0 == TK_TYPEOF || k0 == TK_INT128 || k0 == TK_UINT128 ||
                                  k0 == TK_BUILTIN_VA_LIST || (k0 == TK_IDENT && fn_name_tok != UINT32_MAX && pos < fn_name_tok));
                     if (__ballot_sync(0xFFFFFFFFu, is_t) != 0u) has_type_bn = true;
                 }
@@ -10954,7 +11050,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                     } else {
                         ws.gs_pure_lit = 0u;
                         cur.pos = ws.gs_cur_lb;
-                        emit_global_init(cur, env, ws.gs_cur_foff, ws.gs_cur_ftid, 1, ws.st_vsec);
+                        emit_global_init(cur, env, ws.gs_cur_foff, ws.gs_cur_ftid, 1, ws.st_vsec, nullptr, ws.gs_cur_fov);
                     }
                     ws.gs_fidx++;
                     if (!cur.match(TK_COMMA)) cur.pos = ws.gs_end_rb;
@@ -10974,20 +11070,24 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 cur.pos += 3u;
                             } else {
                                 ws.gs_pure_lit = 0u;
+                                clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff, ws.st_doff + env.types[ws.st_decl_tid].size, ws.gs_dr_start);
                                 cur.pos = ws.st_lbrace;
-                                emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec);
+                                emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec, nullptr, ws.gs_dr_start);
                                 break;
                             }
                         } else {
                             ws.gs_pure_lit = 0u;
+                            clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff, ws.st_doff + env.types[ws.st_decl_tid].size, ws.gs_dr_start);
                             cur.pos = ws.st_lbrace;
-                            emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec);
+                            emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec, nullptr, ws.gs_dr_start);
                             break;
                         }
                     }
                     if (ws.gs_fidx >= ws.gs_nfields) break;
                     const FieldRec& f = env.fields[ws.gs_fstart + ws.gs_fidx];
                     const TypeRec& ft = env.types[f.type_id];
+                    uint32_t fsz = ft.size ? ft.size : 1u;
+                    uint32_t fov = (f.offset < ws.gs_max_off) ? ws.gs_dr_start : UINT32_MAX;
                     uint32_t flb = cur.pos;
                     uint32_t frb = (cur.kind() == TK_LBRACE && ts.d_match && ts.d_match[flb] != UINT32_MAX && ts.d_match[flb] < ws.gs_end_rb)
                                    ? ts.d_match[flb] : UINT32_MAX;
@@ -10995,6 +11095,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                         const TypeRec& et = env.types[ft.base];
                         if ((ty_is_int(et) || ty_is_float(et)) &&
                             (et.size == 1 || et.size == 2 || et.size == 4 || et.size == 8 || et.size == 16)) {
+                            if (fov != UINT32_MAX) clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff + f.offset, ws.st_doff + f.offset + fsz, fov);
+                            ws.gs_cur_fov = fov;
+                            if (f.offset + fsz > ws.gs_max_off) ws.gs_max_off = f.offset + fsz;
                             ws.gs_cur_lb = flb; ws.gs_cur_rb = frb;
                             ws.gs_cur_foff = ws.st_doff + f.offset; ws.gs_cur_ftid = f.type_id;
                             ws.cmd = 1; ws.p0 = flb; ws.p1 = frb; ws.p2 = ws.gs_cur_foff;
@@ -11006,6 +11109,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             const TypeRec& st2 = env.types[et.base];
                             if ((ty_is_int(st2) || ty_is_float(st2)) &&
                                 (st2.size == 1 || st2.size == 2 || st2.size == 4 || st2.size == 8)) {
+                                if (fov != UINT32_MAX) clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff + f.offset, ws.st_doff + f.offset + fsz, fov);
+                                ws.gs_cur_fov = fov;
+                                if (f.offset + fsz > ws.gs_max_off) ws.gs_max_off = f.offset + fsz;
                                 ws.gs_cur_lb = flb; ws.gs_cur_rb = frb;
                                 ws.gs_cur_foff = ws.st_doff + f.offset; ws.gs_cur_ftid = f.type_id;
                                 ws.cmd = 2; ws.is_2d = 1; ws.nfields = et.array_len; ws.fsz[0] = (uint8_t)st2.size;
@@ -11018,7 +11124,8 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                         }
                     }
                     ws.gs_pure_lit = 0u;
-                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec, nullptr, fov);
+                    if (f.offset + fsz > ws.gs_max_off) ws.gs_max_off = f.offset + fsz;
                     ws.gs_fidx++;
                     if (!cur.match(TK_COMMA)) break;
                 }
@@ -11559,6 +11666,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                         ws.st_al = al; ws.st_dflags = dflags; ws.st_vsec = vsec; ws.st_lbrace = lb; ws.st_rbrace = rb;
                                         ws.gs_fidx = 0; ws.gs_nfields = vt.members_count; ws.gs_fstart = vt.members_start;
                                         ws.gs_end_rb = rb; ws.gs_pure_lit = 1u;
+                                        ws.gs_dr_start = env.num_data_relocs; ws.gs_max_off = 0u; ws.gs_cur_fov = UINT32_MAX;
                                         cur.pos = lb + 1u;
                                         ws.state = 4u;
                                         // Process first field (may dispatch warp!)
@@ -11577,20 +11685,24 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                         cur.pos += 3u;
                                                     } else {
                                                         ws.gs_pure_lit = 0u;
+                                                        clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff, ws.st_doff + env.types[ws.st_decl_tid].size, ws.gs_dr_start);
                                                         cur.pos = ws.st_lbrace;
-                                                        emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec);
+                                                        emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec, nullptr, ws.gs_dr_start);
                                                         break;
                                                     }
                                                 } else {
                                                     ws.gs_pure_lit = 0u;
+                                                    clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff, ws.st_doff + env.types[ws.st_decl_tid].size, ws.gs_dr_start);
                                                     cur.pos = ws.st_lbrace;
-                                                    emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec);
+                                                    emit_global_init(cur, env, ws.st_doff, ws.st_decl_tid, 0, ws.st_vsec, nullptr, ws.gs_dr_start);
                                                     break;
                                                 }
                                             }
                                             if (ws.gs_fidx >= ws.gs_nfields) break;
                                             const FieldRec& f = env.fields[ws.gs_fstart + ws.gs_fidx];
                                             const TypeRec& ft = env.types[f.type_id];
+                                            uint32_t fsz = ft.size ? ft.size : 1u;
+                                            uint32_t fov = (f.offset < ws.gs_max_off) ? ws.gs_dr_start : UINT32_MAX;
                                             uint32_t flb = cur.pos;
                                             uint32_t frb = (cur.kind() == TK_LBRACE && ts.d_match && ts.d_match[flb] != UINT32_MAX && ts.d_match[flb] < ws.gs_end_rb)
                                                            ? ts.d_match[flb] : UINT32_MAX;
@@ -11598,6 +11710,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                 const TypeRec& et = env.types[ft.base];
                                                 if ((ty_is_int(et) || ty_is_float(et)) &&
                                                     (et.size == 1 || et.size == 2 || et.size == 4 || et.size == 8 || et.size == 16)) {
+                                                    if (fov != UINT32_MAX) clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff + f.offset, ws.st_doff + f.offset + fsz, fov);
+                                                    ws.gs_cur_fov = fov;
+                                                    if (f.offset + fsz > ws.gs_max_off) ws.gs_max_off = f.offset + fsz;
                                                     ws.gs_cur_lb = flb; ws.gs_cur_rb = frb;
                                                     ws.gs_cur_foff = ws.st_doff + f.offset; ws.gs_cur_ftid = f.type_id;
                                                     ws.cmd = 1; ws.p0 = flb; ws.p1 = frb; ws.p2 = ws.gs_cur_foff;
@@ -11609,6 +11724,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                     const TypeRec& st2 = env.types[et.base];
                                                     if ((ty_is_int(st2) || ty_is_float(st2)) &&
                                                         (st2.size == 1 || st2.size == 2 || st2.size == 4 || st2.size == 8)) {
+                                                        if (fov != UINT32_MAX) clear_data_range_and_relocs(env, ws.st_vsec, ws.st_doff + f.offset, ws.st_doff + f.offset + fsz, fov);
+                                                        ws.gs_cur_fov = fov;
+                                                        if (f.offset + fsz > ws.gs_max_off) ws.gs_max_off = f.offset + fsz;
                                                         ws.gs_cur_lb = flb; ws.gs_cur_rb = frb;
                                                         ws.gs_cur_foff = ws.st_doff + f.offset; ws.gs_cur_ftid = f.type_id;
                                                         ws.cmd = 2; ws.is_2d = 1; ws.nfields = et.array_len; ws.fsz[0] = (uint8_t)st2.size;
@@ -11621,7 +11739,8 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                 }
                                             }
                                             ws.gs_pure_lit = 0u;
-                                            emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                                            emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec, nullptr, fov);
+                                            if (f.offset + fsz > ws.gs_max_off) ws.gs_max_off = f.offset + fsz;
                                             ws.gs_fidx++;
                                             if (!cur.match(TK_COMMA)) break;
                                         }
@@ -11775,9 +11894,13 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
                                 env.syms[sid].section = vsec;
                                 env.syms[sid].is_defined = 1;
-                                if (vsec >= SEC_FIRST_CUSTOM && env.cdata_items && env.num_cdata_items < env.max_cdata_items) {
+                                if (vsec >= SEC_FIRST_CUSTOM) {
                                     env.syms[sid].val = 0;
-                                    env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+                                    if (env.cdata_items && env.num_cdata_items < env.max_cdata_items) {
+                                        env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+                                    } else {
+                                        tu_record_overflow(env, 4u);
+                                    }
                                 } else if (vsec == SEC_DATA) {
                                     env.syms[sid].val = (int64_t)tu_alloc_data(env, sz, al);
                                 } else if (vsec == SEC_RODATA) {

@@ -111,12 +111,12 @@ enum SymSection : uint8_t {
     SEC_RODATA = 2,
     SEC_DATA   = 3,
     SEC_BSS    = 4,
-    SEC_FIRST_CUSTOM = 5, // 5..68 map to env.custom_secs[sec - 5]
+    SEC_FIRST_CUSTOM = 5, // 5..132 map to env.custom_secs[sec - 5]
     SEC_REGVAR = 255      // global register variable (`register T x asm("rsp")`), no storage!
 };
 
-static constexpr uint32_t MAX_CUSTOM_SECS_TU = 64;
-static constexpr uint32_t MAX_CDATA_ITEMS_TU = 512;
+static constexpr uint32_t MAX_CUSTOM_SECS_TU = 128;
+static constexpr uint32_t MAX_CDATA_ITEMS_TU = 4096;
 
 struct CustomSecRec {
     uint64_t name_hash;
@@ -265,7 +265,7 @@ struct TuEnv {
     int32_t         sym_ind_thunk_rax;
     int32_t         sym_ssp_fail;
     int32_t         sym_ssp_guard;
-    uint32_t        data_overflow;  // bit 0 = .rodata overflow, bit 1 = .data overflow
+    uint32_t        data_overflow;  // bit 0 = .rodata, bit 1 = .data, bit 2 = cdata_items, bit 3 = custom_secs, bit 4 = data_relocs
 };
 
 // ============================================================
@@ -357,6 +357,9 @@ __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uin
 __device__ __forceinline__ bool ty_is_int(const TypeRec& t) {
     return (t.kind >= TY_BOOL && t.kind <= TY_U64) || t.kind == TY_ENUM;
 }
+__device__ __forceinline__ bool ty_is_int128(const TypeRec& t) {
+    return t.kind == TY_I128 || t.kind == TY_U128;
+}
 __device__ __forceinline__ bool ty_is_float(const TypeRec& t) {
     return t.kind == TY_F32 || t.kind == TY_F64 || t.kind == TY_F80;
 }
@@ -387,6 +390,8 @@ __device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1
     if (k1 == TY_F80 || k2 == TY_F80) return TID_F80;
     if (k1 == TY_F64 || k2 == TY_F64) return TID_F64;
     if (k1 == TY_F32 || k2 == TY_F32) return TID_F32;
+    if (k1 == TY_U128 || k2 == TY_U128) return TID_U128;
+    if (k1 == TY_I128 || k2 == TY_I128) return TID_I128;
     t1 = ty_int_promote(env, t1);
     t2 = ty_int_promote(env, t2);
     k1 = env.types[t1].kind; k2 = env.types[t2].kind;
@@ -742,6 +747,11 @@ __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t al
     return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0, &env.data_overflow, 2u);
 }
 
+__device__ __forceinline__ void tu_record_overflow(TuEnv& env, uint32_t bit) {
+    if (env.single_threaded) env.data_overflow |= bit;
+    else atomicOr(&env.data_overflow, bit);
+}
+
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
 }
@@ -809,7 +819,7 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
         }
     }
     uint32_t idx = env.single_threaded ? (env.num_custom_secs++) : atomicAdd(&env.num_custom_secs, 1u);
-    if (idx >= env.max_custom_secs) return is_exec ? SEC_TEXT : SEC_DATA;
+    if (idx >= env.max_custom_secs) { tu_record_overflow(env, 8u); return is_exec ? SEC_TEXT : SEC_DATA; }
     CustomSecRec& cs = env.custom_secs[idx];
     cs.name_hash = h;
     cs.name_off  = name_off;

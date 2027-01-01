@@ -45,6 +45,7 @@ struct CliOpts {
     std::vector<std::string> inc_dirs;
     std::vector<std::string> defines;
     std::vector<std::string> force_includes;
+    std::vector<std::pair<std::string, std::string>> macro_prefix_maps;
     std::string out_file;
     std::string out_dir;
     std::string emit_archive;
@@ -181,6 +182,15 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             while (std::getline(ifs, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
                 if (!line.empty()) opt.inputs.push_back(line);
+            }
+        } else if (a.rfind("-fmacro-prefix-map=", 0) == 0 || a.rfind("-ffile-prefix-map=", 0) == 0) {
+            constexpr size_t kMacroLen = sizeof("-fmacro-prefix-map=") - 1;
+            constexpr size_t kFileLen  = sizeof("-ffile-prefix-map=") - 1;
+            size_t prefix_len = (a.rfind("-fmacro-prefix-map=", 0) == 0) ? kMacroLen : kFileLen;
+            std::string spec = a.substr(prefix_len);
+            size_t eq = spec.find('=');
+            if (eq != std::string::npos && eq > 0) {
+                opt.macro_prefix_maps.emplace_back(spec.substr(0, eq), spec.substr(eq + 1));
             }
         } else if (a[0] == '-') {
             // Accept standard GCC/Clang flags cleanly
@@ -455,6 +465,11 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.defines) { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.force_includes) { env_key.append("F:"); env_key.append(s); env_key.push_back('\0'); }
+        for (const auto& pm : opt.macro_prefix_maps) {
+            env_key.append("M:"); env_key.append(pm.first);
+            env_key.push_back('='); env_key.append(pm.second);
+            env_key.push_back('\0');
+        }
 
         req_key.reserve(env_key.size() + opt.inputs.size() * 64 + 64);
         req_key.append(env_key);
@@ -493,7 +508,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
             enable_pch ? &pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr);
+            daemon ? &daemon->vfs_cache : nullptr,
+            opt.macro_prefix_maps);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);

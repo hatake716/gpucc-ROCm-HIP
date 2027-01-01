@@ -269,6 +269,7 @@ enum TokKind : uint8_t {
     TK_BUILTIN_MUL_OVF,     // __builtin_mul_overflow
     TK_BUILTIN_ALLOCA,      // __builtin_alloca / __builtin_alloca_uninitialized
     TK_INT128,         // __int128
+    TK_UINT128,        // __uint128_t
     TK_FLOAT32,        // _Float32
     TK_FLOAT64,        // _Float64
     TK_FLOAT32X,       // _Float32x
@@ -345,6 +346,8 @@ enum TokFlags : uint16_t {
 struct VfsFileEntry {
     uint32_t path_off;      // offset in vfs_paths
     uint32_t path_len;
+    uint32_t macro_path_off;// remapped __FILE__ offset in vfs_paths (-fmacro-prefix-map / -ffile-prefix-map)
+    uint32_t macro_path_len;
     uint32_t dir_off;       // parent directory offset in vfs_paths
     uint32_t dir_len;
     uint32_t data_off;      // offset in vfs_data (NUL-terminated)

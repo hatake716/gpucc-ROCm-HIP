@@ -437,7 +437,7 @@ static __global__ void k_elf_layout_tus(
         }
     }
 
-    // 2. Pack custom data/bss section items sequentially with alignment (ncd <= 512)
+    // 2. Pack custom data/bss section items sequentially with alignment
     uint32_t ncd = (env.cdata_items && env.num_cdata_items <= env.max_cdata_items)
                    ? env.num_cdata_items : (env.cdata_items ? env.max_cdata_items : 0u);
     if (ncd > 0u && tid == 0u) {
@@ -458,7 +458,7 @@ static __global__ void k_elf_layout_tus(
     __syncthreads();
 
     // 3. Count .rela.rodata vs .rela.data vs custom section data relocs & map custom data reloc offsets!
-    uint32_t ndr = env.num_data_relocs;
+    uint32_t ndr = (env.num_data_relocs <= env.max_data_relocs) ? env.num_data_relocs : env.max_data_relocs;
     if (ndr > 0u) {
         uint32_t my_rr = 0u, my_dr = 0u;
         for (uint32_t r = tid; r < ndr; r += 256u) {
@@ -994,7 +994,7 @@ static __global__ void k_elf_emit_tus(
     }
 
     // 4. 256-Thread Parallel .rela.rodata, .rela.data & Custom Data Section Relocations
-    uint32_t ndr = env.num_data_relocs;
+    uint32_t ndr = (env.num_data_relocs <= env.max_data_relocs) ? env.num_data_relocs : env.max_data_relocs;
     Elf64_Rela_Dev* rrodata = (Elf64_Rela_Dev*)(out + s_relaro_off);
     Elf64_Rela_Dev* rdata   = (Elf64_Rela_Dev*)(out + s_relad_off);
     if (ndr > 0u) {

@@ -187,7 +187,7 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__builtin_mul_overflow"): return (len == 22) ? TK_BUILTIN_MUL_OVF : TK_IDENT;
         case lex_kw_hash("__builtin_alloca"):       return (len == 16) ? TK_BUILTIN_ALLOCA : TK_IDENT;
         case lex_kw_hash("__builtin_alloca_uninitialized"): return (len == 30) ? TK_BUILTIN_ALLOCA : TK_IDENT;
-        case lex_kw_hash("__uint128_t"):           return (len == 11) ? TK_INT128 : TK_IDENT;
+        case lex_kw_hash("__uint128_t"):           return (len == 11) ? TK_UINT128 : TK_IDENT;
         case lex_kw_hash("__typeof_unqual__"):     return (len == 17) ? TK_TYPEOF : TK_IDENT;
         default:                                    return TK_IDENT;
     }

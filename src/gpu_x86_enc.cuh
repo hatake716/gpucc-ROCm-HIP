@@ -106,6 +106,7 @@ struct X64Asm {
     __device__ __forceinline__ bool try_get_inlined_imm(uint32_t, uint32_t, int64_t&) const { return false; }
     __device__ __forceinline__ bool try_pop_rax_load(uint32_t) { return false; }
     __device__ __forceinline__ void mark_last_noreturn() {}
+    __device__ __forceinline__ void mark_jcc_preserve_rax(uint32_t) {}
     __device__ __forceinline__ void add_reloc(uint32_t off, uint32_t target_id, int32_t addend, uint8_t type, uint8_t tkind) {
         if (num_relocs < max_relocs) {
             relocs[num_relocs] = {off, target_id, addend, type, tkind};
@@ -291,7 +292,9 @@ struct X64Asm {
     }
 
     __device__ __forceinline__ void add_rr64(uint8_t d, uint8_t s) { alu_rr64(0x01, d, s); }
+    __device__ __forceinline__ void adc_rr64(uint8_t d, uint8_t s) { alu_rr64(0x11, d, s); }
     __device__ __forceinline__ void sub_rr64(uint8_t d, uint8_t s) { alu_rr64(0x29, d, s); }
+    __device__ __forceinline__ void sbb_rr64(uint8_t d, uint8_t s) { alu_rr64(0x19, d, s); }
     __device__ __forceinline__ void and_rr64(uint8_t d, uint8_t s) { alu_rr64(0x21, d, s); }
     __device__ __forceinline__ void or_rr64(uint8_t d, uint8_t s)  { alu_rr64(0x09, d, s); }
     __device__ __forceinline__ void xor_rr64(uint8_t d, uint8_t s) { alu_rr64(0x31, d, s); }

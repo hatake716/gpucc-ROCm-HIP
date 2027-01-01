@@ -76,6 +76,8 @@ struct LeanWarpBuf {
     LeanFieldCache field_cache[32];
     uint32_t       cache_epoch;
     uint32_t       sbase[LEAN_MAX_SCOPES];
+    int32_t        sframe[LEAN_MAX_SCOPES];
+    uint32_t       slbl[LEAN_MAX_SCOPES];
     uint32_t       ret_p[LEAN_MAX_PATCHES];
     uint32_t       brk_p[LEAN_MAX_PATCHES];
     uint32_t       cnt_p[LEAN_MAX_PATCHES];
@@ -105,6 +107,7 @@ struct LeanCompiler {
     X64IrRec        a;
     LeanType        ret_ty;
     int32_t         frame_used;
+    int32_t         max_frame_used;
     uint32_t        rt_ops;
     bool            is_kern;
     bool            in_switch;
@@ -121,6 +124,7 @@ struct LeanCompiler {
     uint32_t        ngoto;
     uint32_t        nsw_cases;
     int32_t         sw_def_pos;
+    uint32_t        sw_etid;
 
     __device__ __forceinline__ void fail(uint8_t r = 1u) {
         if (!bail) bail_reason = r;
@@ -146,6 +150,7 @@ struct LeanCompiler {
         if (al < 8u) al = 8u;
         if (sz == 0u) sz = 8u;
         frame_used = (int32_t)(((uint32_t)frame_used + sz + al - 1u) & ~(al - 1u));
+        if (frame_used > max_frame_used) max_frame_used = frame_used;
         return -frame_used;
     }
 
@@ -305,6 +310,23 @@ struct LeanCompiler {
         else if (tr.size == 2u) a.mov_mr16(base, disp, RAX);
         else if (tr.size == 1u) a.mov_mr8(base, disp, RAX);
         else fail(5u);
+    }
+
+    __device__ __forceinline__ int64_t norm_switch_case_val(int64_t cv, uint32_t etid) const {
+        const TypeRec& et = env->types[etid];
+        switch (et.kind) {
+            case TY_BOOL: return (cv != 0) ? 1LL : 0LL;
+            case TY_I8:   return (int64_t)(int8_t)cv;
+            case TY_U8:   return (int64_t)(uint8_t)cv;
+            case TY_I16:  return (int64_t)(int16_t)cv;
+            case TY_U16:  return (int64_t)(uint16_t)cv;
+            case TY_I32:  return (int64_t)(int32_t)cv;
+            case TY_U32:  return (int64_t)(uint32_t)cv;
+            case TY_ENUM:
+                if (et.size <= 4) return et.is_unsigned ? (int64_t)(uint32_t)cv : (int64_t)(int32_t)cv;
+                return cv;
+            default:      return cv;
+        }
     }
 
     __device__ __forceinline__ void emit_cast(LeanType from, LeanType to) {
@@ -472,6 +494,7 @@ struct LeanCompiler {
         LeanType rty = norm_tid(ft.base);
         if (rty.ptr == 0u && env->types[rty.tid].kind != TY_VOID && !is_scalar(rty)) { fail(11u); return {{TID_I32, 0}, false, 0}; }
 
+        int32_t f_before = frame_used;
         int32_t fn_slot = 0;
         if (direct_sid == UINT32_MAX) {
             fn_slot = alloc_stack(8u, 8u);
@@ -529,6 +552,7 @@ struct LeanCompiler {
         }
         if (stk_bytes > 0) a.add_ri64(RSP, stk_bytes);
         a.mov_rm64(RSP, RSP, 0);
+        frame_used = f_before;
         if (rty.ptr == 0u && env->types[rty.tid].kind != TY_VOID) {
             const TypeRec& rt = env->types[rty.tid];
             if (rt.size == 1u) { if (rt.is_unsigned || rt.kind == TY_BOOL) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
@@ -1277,7 +1301,10 @@ struct LeanCompiler {
         if (k == TK_LBRACE) {
             pos++;
             if (sdep >= LEAN_MAX_SCOPES) { fail(8u); return; }
-            wb->sbase[sdep++] = nloc;
+            wb->sbase[sdep] = nloc;
+            wb->sframe[sdep] = frame_used;
+            wb->slbl[sdep] = nlbl;
+            sdep++;
             while (!bail && pos < end && kind() != TK_RBRACE) {
                 while (kind() == TK_EXTENSION) pos++;
                 if (kind() == TK_RBRACE) break;
@@ -1285,7 +1312,9 @@ struct LeanCompiler {
                 else gen_stmt(depth + 1);
             }
             expect(TK_RBRACE);
-            pop_locals_lean(wb->sbase[--sdep]);
+            sdep--;
+            pop_locals_lean(wb->sbase[sdep]);
+            if (sdep >= 1u && nlbl == wb->slbl[sdep] && frame_used > wb->sframe[sdep]) frame_used = wb->sframe[sdep];
             return;
         }
         if (k == TK_IDENT && kind(1) == TK_COLON) {
@@ -1399,7 +1428,10 @@ struct LeanCompiler {
             pos++;
             expect(TK_LPAREN);
             if (bail || sdep >= LEAN_MAX_SCOPES || ldep >= LEAN_MAX_LOOPS) { fail(8u); return; }
-            wb->sbase[sdep++] = nloc;
+            wb->sbase[sdep] = nloc;
+            wb->sframe[sdep] = frame_used;
+            wb->slbl[sdep] = nlbl;
+            sdep++;
             if (kind() != TK_SEMI) {
                 if (is_type_start()) gen_local_decl(depth + 1);
                 else { gen_expr(depth + 1); expect(TK_SEMI); }
@@ -1442,7 +1474,9 @@ struct LeanCompiler {
             if (jf != UINT32_MAX) a.patch_branch(jf, ex);
             for (uint32_t i = bs; i < nbrk; i++) a.patch_branch(wb->brk_p[i], ex);
             nbrk = bs;
-            pop_locals_lean(wb->sbase[--sdep]);
+            sdep--;
+            pop_locals_lean(wb->sbase[sdep]);
+            if (sdep >= 1u && nlbl == wb->slbl[sdep] && frame_used > wb->sframe[sdep]) frame_used = wb->sframe[sdep];
             return;
         }
         if (k == TK_SWITCH) {
@@ -1453,8 +1487,13 @@ struct LeanCompiler {
             LeanVal sv = gen_expr(depth + 1);
             expect(TK_RPAREN);
             if (bail || !is_int(sv.ty) || rt_ops == rt0) { fail(9u); return; }
+            int32_t f_sw = frame_used;
             int32_t sw_slot = alloc_stack(8u, 8u);
-            emit_cast(sv.ty, {TID_I64, 0});
+            int32_t f_after_sw = frame_used;
+            sw_etid = ty_int_promote(*env, sv.ty.tid);
+            emit_cast(sv.ty, {sw_etid, 0});
+            if (env->types[sw_etid].kind == TY_U32) a.mov_rr32(RAX, RAX);
+            else if (env->types[sw_etid].kind == TY_I32) a.movsxd_rr(RAX, RAX);
             a.mov_mr64(RBP, sw_slot, RAX);
             uint32_t j_disp = a.jmp_rel32();
             uint32_t bs = nbrk;
@@ -1488,6 +1527,7 @@ struct LeanCompiler {
             a.patch_branch(j_end, ex);
             for (uint32_t i = bs; i < nbrk; i++) a.patch_branch(wb->brk_p[i], ex);
             nbrk = bs;
+            if (frame_used == f_after_sw) frame_used = f_sw;
             return;
         }
         if (k == TK_CASE) {
@@ -1509,7 +1549,7 @@ struct LeanCompiler {
             if (neg) cv = -cv;
             if (kind() != TK_COLON) { fail(9u); return; } // bail on GNU case range `a ... b:` or complex expr!
             pos++;
-            wb->sw_cases[nsw_cases++] = {cv, a.pos};
+            wb->sw_cases[nsw_cases++] = {norm_switch_case_val(cv, sw_etid), a.pos};
             if (kind() != TK_RBRACE) gen_stmt(depth + 1);
             return;
         }
@@ -1556,10 +1596,11 @@ struct LeanCompiler {
         func_sym_id = fj.sym_id;
         a = {wb->ops, 0u, LEAN_MAX_IR_OPS, 0u, false};
         frame_used = 0;
+        max_frame_used = 0;
         rt_ops = 0;
         in_switch = false;
         nloc = 0; sdep = 0; nret = 0; nbrk = 0; ncnt = 0; ldep = 0;
-        nlbl = 0; ngoto = 0; nsw_cases = 0; sw_def_pos = -1;
+        nlbl = 0; ngoto = 0; nsw_cases = 0; sw_def_pos = -1; sw_etid = TID_I32;
         {
             uint32_t* lh32 = reinterpret_cast<uint32_t*>(wb->local_hash);
             for (int b = 0; b < 16; b++) lh32[b] = 0xFFFFFFFFu;
@@ -1610,7 +1651,7 @@ struct LeanCompiler {
         a.leave();
         a.ret();
 
-        int32_t fsz = (frame_used + 15) & ~15;
+        int32_t fsz = (max_frame_used + 15) & ~15;
         if (fsz > 0) a.patch32(sub_idx, (uint32_t)fsz);
         else a.ops[sub_idx].op = IR_NOP;
         return !a.overflow && a.pos > 0u && a.pos <= LEAN_MAX_IR_OPS;
@@ -1620,7 +1661,7 @@ struct LeanCompiler {
 __device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
     return (k == TK_ASM || k == TK_FLOAT || k == TK_STATIC ||
             k == TK_GENERIC || k == TK_TYPEOF || k == TK_AUTO_TYPE ||
-            k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 ||
+            k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 || k == TK_UINT128 ||
             k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_CONSTANT_P ||
             k == TK_BUILTIN_CHOOSE_EXPR || k == TK_BUILTIN_OFFSETOF || k == TK_BUILTIN_VA_START ||
             k == TK_BUILTIN_VA_ARG || k == TK_BUILTIN_VA_LIST || k == TK_BUILTIN_TYPES_COMPAT ||

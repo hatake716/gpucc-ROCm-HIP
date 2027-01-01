@@ -275,7 +275,12 @@ __global__ void k_clone_pch_envs(
         dst.num_syms        = ns;
         dst.rodata_size     = rsz;
         dst.data_size       = dsz;
-        dst.data_overflow   = src.data_overflow | ((src.rodata_size > dst.rodata_cap) ? 1u : 0u) | ((src.data_size > dst.data_cap) ? 2u : 0u);
+        dst.data_overflow   = src.data_overflow
+                            | ((src.rodata_size > dst.rodata_cap) ? 1u : 0u)
+                            | ((src.data_size > dst.data_cap) ? 2u : 0u)
+                            | ((src.num_cdata_items > dst.max_cdata_items) ? 4u : 0u)
+                            | ((src.num_custom_secs > dst.max_custom_secs) ? 8u : 0u)
+                            | ((src.num_data_relocs > dst.max_data_relocs) ? 16u : 0u);
         dst.bss_size        = src.bss_size;
         dst.num_data_relocs = ndr;
         dst.synth_used      = ssz;
@@ -4960,7 +4965,8 @@ __global__ void k_post_ir_seed(
         }
         __syncthreads();
         uint32_t n_sv = (s_n_svars < 512u) ? s_n_svars : 512u;
-        for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
+        uint32_t ndr = (env.num_data_relocs <= env.max_data_relocs) ? env.num_data_relocs : env.max_data_relocs;
+        for (uint32_t k = tid; k < ndr; k += blockDim.x) {
             const RelocRec& rr = env.data_relocs[k];
             if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
                 bool root_reloc = s_svars_ovf || (rr.src_sec != SEC_DATA && rr.src_sec != SEC_RODATA);
@@ -5041,7 +5047,8 @@ __global__ void k_post_ir_prop_data_relocs(
 
     uint32_t nl = (s_n_live < 512u) ? s_n_live : 512u;
     if (nl == 0u && !s_ovf) return;
-    for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
+    uint32_t ndr = (env.num_data_relocs <= env.max_data_relocs) ? env.num_data_relocs : env.max_data_relocs;
+    for (uint32_t k = tid; k < ndr; k += blockDim.x) {
         const RelocRec& rr = env.data_relocs[k];
         if (rr.target_kind != REL_SYM || rr.target_id >= nsyms) continue;
         if (env.syms[rr.target_id].is_referenced & 4u) continue;
@@ -5195,7 +5202,7 @@ __global__ void k_post_ir_finalize(
     __syncthreads();
     if (tid == 0) {
         if (env.num_data_relocs > 0u) {
-            uint32_t ndr = env.num_data_relocs;
+            uint32_t ndr = (env.num_data_relocs <= env.max_data_relocs) ? env.num_data_relocs : env.max_data_relocs;
             uint32_t n_dead = (s_n_dead < 512u) ? s_n_dead : 512u;
             uint32_t w = 0u;
             for (uint32_t k = 0u; k < ndr; k++) {
@@ -5885,6 +5892,7 @@ void gpu_run_backend_arch_d(
     const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : ((compile_flags & CF_KERNEL_MODEL) ? (2 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024)));
     const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : ((compile_flags & CF_KERNEL_MODEL) ? (4 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
     const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (heavy_tu ? 16384 : 4096);
+    const uint32_t MAX_CDATA_TU   = single_giant ? 8192u : MAX_CDATA_ITEMS_TU;
     const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
     const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (1536 * 1024) : (16 * 1024);
     const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096);
@@ -5900,7 +5908,7 @@ void gpu_run_backend_arch_d(
     RelocRec*     d_all_drelocs = P.drelocs.ensure<RelocRec>((size_t)num_tus * MAX_DRELOC_TU);
     char*         d_all_synth   = P.synth.ensure<char>((size_t)num_tus * MAX_SYNTH_TU);
     CustomSecRec* d_all_csecs   = P.csecs.ensure<CustomSecRec>((size_t)num_tus * MAX_CUSTOM_SECS_TU);
-    CustomDataItem* d_all_cdata = P.cdata.ensure<CustomDataItem>((size_t)num_tus * MAX_CDATA_ITEMS_TU);
+    CustomDataItem* d_all_cdata = P.cdata.ensure<CustomDataItem>((size_t)num_tus * MAX_CDATA_TU);
     char*         d_all_asm_txt = P.asm_text.ensure<char>((size_t)num_tus * MAX_ASM_TXT_TU);
     TuEnv*        d_envs        = P.envs.ensure<TuEnv>(num_tus);
 
@@ -5933,7 +5941,7 @@ void gpu_run_backend_arch_d(
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
         e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
-        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
+        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_TU;       e.max_cdata_items = MAX_CDATA_TU;
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
         e.wave_src        = ts.d_src;
         e.pch_src         = pch_ts.d_src;
@@ -6994,8 +7002,10 @@ void gpu_run_backend_arch_d(
         for (uint32_t t = 0; t < num_tus; t++) {
             const TuEnv& e = h_ovf_envs[t];
             if (e.data_overflow) {
-                fprintf(stderr, "gpucc FATAL: TU %u overflowed .rodata/.data buffer (flags=%#x, rodata=%u/%u, data=%u/%u)!\n",
-                        t, e.data_overflow, e.rodata_size, e.rodata_cap, e.data_size, e.data_cap);
+                fprintf(stderr, "gpucc FATAL: TU %u overflowed buffer (flags=%#x, rodata=%u/%u, data=%u/%u, cdata=%u/%u, csecs=%u/%u, drelocs=%u/%u)!\n",
+                        t, e.data_overflow, e.rodata_size, e.rodata_cap, e.data_size, e.data_cap,
+                        e.num_cdata_items, e.max_cdata_items, e.num_custom_secs, e.max_custom_secs,
+                        e.num_data_relocs, e.max_data_relocs);
             }
         }
         exit(1);

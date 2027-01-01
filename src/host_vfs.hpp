@@ -357,6 +357,7 @@ struct HostVfsBuilder {
     std::vector<int>         inc_dir_fds;
     std::string predefs;
     std::string cached_cwd;
+    std::vector<std::pair<std::string, std::string>> macro_prefix_maps;
 
     std::string paths_buf;
     std::vector<VfsFileEntry> files;
@@ -494,6 +495,33 @@ struct HostVfsBuilder {
         if (r.back() != '/') r.push_back('/');
         r.append(p);
         return r;
+    }
+
+    std::string normalize_prefix_old(const std::string& raw) const {
+        if (raw.empty()) return raw;
+        bool trailing_slash = (raw.back() == '/');
+        std::string np = norm_path(make_abs(raw));
+        if (trailing_slash && !np.empty() && np.back() != '/') {
+            np.push_back('/');
+        }
+        return np;
+    }
+
+    std::string apply_macro_prefix_map(const std::string& p) const {
+        for (size_t i = macro_prefix_maps.size(); i > 0; i--) {
+            const auto& m = macro_prefix_maps[i - 1];
+            if (m.first.empty()) continue;
+            if (p.size() >= m.first.size() && p.compare(0, m.first.size(), m.first) == 0) {
+                if (m.first.back() == '/' || p.size() == m.first.size() || p[m.first.size()] == '/') {
+                    std::string out;
+                    out.reserve(m.second.size() + (p.size() - m.first.size()));
+                    out.append(m.second);
+                    out.append(p.data() + m.first.size(), p.size() - m.first.size());
+                    return out;
+                }
+            }
+        }
+        return p;
     }
 
     // ============================================================
@@ -905,9 +933,23 @@ struct HostVfsBuilder {
             paths_buf.push_back('\0');
         }
 
+        uint32_t mp_off = p_off;
+        uint32_t mp_len = (uint32_t)rf.np.size();
+        if (!macro_prefix_maps.empty()) {
+            std::string mp = apply_macro_prefix_map(rf.np);
+            if (mp != rf.np) {
+                mp_off = (uint32_t)paths_buf.size();
+                mp_len = (uint32_t)mp.size();
+                paths_buf.append(mp);
+                paths_buf.push_back('\0');
+            }
+        }
+
         VfsFileEntry e{};
         e.path_off = p_off;
         e.path_len = (uint32_t)rf.np.size();
+        e.macro_path_off = mp_off;
+        e.macro_path_len = mp_len;
         e.dir_off  = d_off;
         e.dir_len  = (uint32_t)dir.size();
         e.data_off = data_off;
@@ -1011,6 +1053,7 @@ struct HostVfsBuilder {
         paths_buf.append(dir); paths_buf.push_back('\0');
         VfsFileEntry e{};
         e.path_off = p_off; e.path_len = (uint32_t)vpath.size();
+        e.macro_path_off = p_off; e.macro_path_len = (uint32_t)vpath.size();
         e.dir_off = d_off;  e.dir_len = (uint32_t)dir.size();
         e.data_off = data_off; e.data_len = data_len;
         e.path_hash = fnv1a_hash(vpath.c_str(), (uint32_t)vpath.size());
@@ -1734,7 +1777,8 @@ struct HostVfsBuilder {
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
-        DaemonVfsCache* dcache = nullptr)
+        DaemonVfsCache* dcache = nullptr,
+        const std::vector<std::pair<std::string, std::string>>& prefix_maps = {})
     {
         daemon_cache = dcache;
         close_inc_dir_fds();
@@ -1747,6 +1791,15 @@ struct HostVfsBuilder {
         char cwdbuf[4096];
         if (::getcwd(cwdbuf, sizeof(cwdbuf))) cached_cwd = cwdbuf;
         else cached_cwd.clear();
+
+        macro_prefix_maps.clear();
+        macro_prefix_maps.reserve(prefix_maps.size());
+        for (const auto& pm : prefix_maps) {
+            std::string norm_old = normalize_prefix_old(pm.first);
+            if (!norm_old.empty()) {
+                macro_prefix_maps.emplace_back(std::move(norm_old), pm.second);
+            }
+        }
 
         inc_dirs.clear();
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
@@ -2028,11 +2081,12 @@ struct HostVfsBuilder {
         uint32_t compile_flags = 0,
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
-        uint32_t max_pchs = 0)
+        uint32_t max_pchs = 0,
+        const std::vector<std::pair<std::string, std::string>>& prefix_maps = {})
     {
         auto fids = build_host(tu_paths, user_inc_dirs, builtin_inc_dir, cli_defines,
                                force_includes, nostdinc, compile_flags, is_c11,
-                               out_pch_plan, max_pchs, nullptr);
+                               out_pch_plan, max_pchs, nullptr, prefix_maps);
         if (fids.empty() && !tu_paths.empty()) exit(1);
         upload_to_gpu(out_vfs, nullptr);
         return fids;

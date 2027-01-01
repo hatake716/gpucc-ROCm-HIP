@@ -40,7 +40,7 @@ enum IrOpcode : uint8_t {
     IR_MOV_RIP_GOT,
     IR_MOV_SYM_32S,
     IR_MOV_RIP_RM64,
-    IR_ADD_RR64, IR_SUB_RR64, IR_AND_RR64, IR_OR_RR64, IR_XOR_RR64, IR_CMP_RR64, IR_TEST_RR64,
+    IR_ADD_RR64, IR_ADC_RR64, IR_SUB_RR64, IR_SBB_RR64, IR_AND_RR64, IR_OR_RR64, IR_XOR_RR64, IR_CMP_RR64, IR_TEST_RR64,
     IR_ADD_RR32, IR_SUB_RR32, IR_AND_RR32, IR_OR_RR32, IR_XOR_RR32, IR_CMP_RR32, IR_TEST_RR32,
     IR_ADD_RI64, IR_OR_RI64,  IR_AND_RI64, IR_SUB_RI64, IR_XOR_RI64, IR_CMP_RI64,
     IR_ADD_RI32, IR_OR_RI32,  IR_AND_RI32, IR_SUB_RI32, IR_XOR_RI32, IR_CMP_RI32,
@@ -171,6 +171,9 @@ struct X64IrRec {
     __device__ __forceinline__ void mark_last_noreturn() {
         if (!overflow && pos > 0u && pos <= cap) ops[pos - 1u].flags |= 2u;
     }
+    __device__ __forceinline__ void mark_jcc_preserve_rax(uint32_t jcc_pos) {
+        if (!overflow && jcc_pos < cap && ops[jcc_pos].op == IR_JCC) ops[jcc_pos].flags |= 2u;
+    }
 
     __device__ __forceinline__ void nop()     { emit_ir(IR_NOP); }
     __device__ __forceinline__ void ud2()     { emit_ir(IR_UD2); }
@@ -223,7 +226,9 @@ struct X64IrRec {
     __device__ __forceinline__ void mov_rip_rm64(uint8_t d, uint32_t sym_id) { emit_ir(IR_MOV_RIP_RM64, d, 0, sym_id); }
 
     __device__ __forceinline__ void add_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_ADD_RR64, d, s); }
+    __device__ __forceinline__ void adc_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_ADC_RR64, d, s); }
     __device__ __forceinline__ void sub_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_SUB_RR64, d, s); }
+    __device__ __forceinline__ void sbb_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_SBB_RR64, d, s); }
     __device__ __forceinline__ void and_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_AND_RR64, d, s); }
     __device__ __forceinline__ void or_rr64(uint8_t d, uint8_t s)   { emit_ir(IR_OR_RR64, d, s); }
     __device__ __forceinline__ void xor_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_XOR_RR64, d, s); }
@@ -507,9 +512,10 @@ __device__ inline void opt_regalloc_warp(
         __syncwarp();
     }
 
-    // Step 0b (32-lane coalesced): mark branch targets (bit 0) & loop-bucket bitmask in SMEM!
+    // Step 0b (32-lane coalesced): mark branch targets & C labels (bit 0) & loop-bucket bitmask in SMEM!
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
+        if (op == IR_CLABEL) ops[i].flags |= 1u;
         if (op == IR_JMP || op == IR_JCC) {
             uint32_t tgt = (uint32_t)ops[i].imm;
             if (tgt < n) ops[tgt].flags |= 1u;
@@ -524,7 +530,6 @@ __device__ inline void opt_regalloc_warp(
         }
     }
     __syncwarp();
-    if (has_asm) return;
 
     // Partition [0, n) into L1-friendly tiled chunks (256 ops/lane per tile = 128 KB/tile!) for Step 1 & Step 3
     auto is_tgt_c = [&](uint32_t idx) -> bool { return (ops[idx].flags & 1u) != 0; };
@@ -539,16 +544,29 @@ __device__ inline void opt_regalloc_warp(
         for (uint32_t i = c_s; i < c_e; i++) {
             uint8_t op = ops[i].op;
             if ((ops[i].flags & 0x30u) != 0) continue;
-            // Fast 1-byte pre-filter: skip 85% of ops that cannot start 1A/1B/1C/1D!
+            // Fast 1-byte pre-filter: skip ops that cannot start 1A/1B/1C/1D/1E!
             if (op != IR_PUSH && op != IR_LEA && op != IR_ADD_RI64 && op != IR_SUB_RI64 && op != IR_MOV_RR64 &&
-                op != IR_CMP_RR64 && op != IR_CMP_RR32 && op != IR_CMP_RI64 && op != IR_CMP_RI32) continue;
+                op != IR_IMUL_RRI64 &&
+                op != IR_CMP_RR64 && op != IR_CMP_RR32 && op != IR_CMP_RI64 && op != IR_CMP_RI32 &&
+                op != IR_TEST_RR64 && op != IR_TEST_RR32) continue;
 
-            // 1A: Eliminate `ADD_RI64 r, 0` / `SUB_RI64 r, 0` / `MOV_RR r, r`
+            // 1A: Eliminate `ADD_RI64 r, 0` / `SUB_RI64 r, 0` / `MOV_RR r, r` & strength-reduce power-of-2 `IMUL_RRI64`
             if ((op == IR_ADD_RI64 || op == IR_SUB_RI64) && ops[i].imm == 0) {
                 ops[i].op = IR_NOP; continue;
             }
             if (op == IR_MOV_RR64 && ops[i].r1 == ops[i].r2) {
                 ops[i].op = IR_NOP; continue;
+            }
+            if (op == IR_IMUL_RRI64 && ops[i].r1 == ops[i].r2) {
+                int64_t im = (int64_t)ops[i].imm;
+                if (im == 1) {
+                    ops[i].op = IR_NOP; continue;
+                }
+                if (im > 1 && (im & (im - 1)) == 0 && im <= (1LL << 62)) {
+                    uint8_t sh = (uint8_t)(__ffsll((long long)im) - 1);
+                    ops[i] = {IR_SHL_I64, ops[i].r1, sh, ops[i].flags, 0, 0};
+                    continue;
+                }
             }
 
             // 1B: Direct Local Assignment Fusion!
@@ -577,22 +595,31 @@ __device__ inline void opt_regalloc_warp(
             }
 
             // 1C: Binary Push/Pop Elimination + Immediate-RHS ALU Fusion!
-            if (op == IR_PUSH && ops[i].r1 == RAX && i + 3 < c_e &&
-                !is_tgt_c(i+1) && !is_tgt_c(i+2) && !is_tgt_c(i+3) &&
+            if (op == IR_PUSH && ops[i].r1 == RAX && i + 2 < c_e &&
+                !is_tgt_c(i+1) && !is_tgt_c(i+2) &&
                 ops[i+2].op == IR_POP && ops[i+2].r1 == RCX)
             {
                 uint8_t m = ops[i+1].op;
-                bool simple_load = (m == IR_MOV_RI64 || m == IR_MOV_RI32 ||
-                                    ((m == IR_MOV_RM64 || m == IR_MOV_RM32 || m == IR_MOVSXD_RM ||
-                                      m == IR_MOVSX_RM8 || m == IR_MOVZX_RM8 || m == IR_MOVSX_RM16 || m == IR_MOVZX_RM16) &&
-                                     ops[i+1].r2 == RBP && (ops[i+1].flags & 0x30u) == 0));
-                uint8_t alu = ops[i+3].op;
-                if (simple_load && ops[i+1].r1 == RAX) {
-                    uint8_t fl3 = ops[i+3].flags;
+                uint8_t fl1 = ops[i+1].flags;
+                bool seg0 = (fl1 & 0x30u) == 0;
+                bool no_clobber_rcx_rsp = (ops[i+1].r2 != RCX && ops[i+1].r2 != RSP);
+                bool safe_rhs = seg0 && ops[i+1].r1 == RAX && (
+                    m == IR_MOV_RI64 || m == IR_MOV_RI32 ||
+                    m == IR_LEA_RIP_RELOC || m == IR_MOV_RIP_GOT || m == IR_MOV_SYM_32S ||
+                    (no_clobber_rcx_rsp && (
+                        m == IR_MOV_RR64 || m == IR_MOV_RR32 || m == IR_MOVSXD_RR ||
+                        m == IR_MOVSX_RR8 || m == IR_MOVZX_RR8 || m == IR_MOVSX_RR16 || m == IR_MOVZX_RR16 ||
+                        m == IR_MOV_RM64 || m == IR_MOV_RM32 || m == IR_MOVSXD_RM ||
+                        m == IR_MOVSX_RM8 || m == IR_MOVZX_RM8 || m == IR_MOVSX_RM16 || m == IR_MOVZX_RM16 ||
+                        m == IR_LEA)));
+                if (safe_rhs) {
                     ops[i] = {IR_MOV_RR64, RCX, RAX, ops[i].flags, 0, 0};
                     ops[i+2].op = IR_NOP;
-                    if ((m == IR_MOV_RI64 || m == IR_MOV_RI32) &&
+                    if (i + 3 < c_e && !is_tgt_c(i+3) &&
+                        (m == IR_MOV_RI64 || m == IR_MOV_RI32) &&
                         (int64_t)ops[i+1].imm >= -2147483648LL && (int64_t)ops[i+1].imm <= 2147483647LL) {
+                        uint8_t alu = ops[i+3].op;
+                        uint8_t fl3 = ops[i+3].flags;
                         uint64_t imm = ops[i+1].imm;
                         if (alu == IR_CMP_RR64 && ops[i+3].r1 == RCX && ops[i+3].r2 == RAX) {
                             ops[i].op = IR_NOP; ops[i+1].op = IR_NOP;
@@ -655,25 +682,45 @@ __device__ inline void opt_regalloc_warp(
                 }
             }
 
-            // 1D: Compare + SetCC + Test + JCC Branch Fusion (4 ops -> 2 ops!)
-            if ((op == IR_CMP_RR64 || op == IR_CMP_RR32 || op == IR_CMP_RI64 || op == IR_CMP_RI32) &&
+            // 1D: Compare/Test + SetCC + Test + JCC Branch Fusion (4 ops -> 2 ops!)
+            if ((op == IR_CMP_RR64 || op == IR_CMP_RR32 || op == IR_CMP_RI64 || op == IR_CMP_RI32 ||
+                 op == IR_TEST_RR64 || op == IR_TEST_RR32) &&
                 i + 3 < c_e && !is_tgt_c(i+1) && !is_tgt_c(i+2) && !is_tgt_c(i+3) &&
                 ops[i+1].op == IR_SETCC && ops[i+1].r2 == RAX &&
                 ops[i+2].op == IR_TEST_RR64 && ops[i+2].r1 == RAX && ops[i+2].r2 == RAX &&
-                ops[i+3].op == IR_JCC && (ops[i+3].r1 == CC_E || ops[i+3].r1 == CC_NE))
+                ops[i+3].op == IR_JCC && (ops[i+3].r1 == CC_E || ops[i+3].r1 == CC_NE) &&
+                (ops[i+3].flags & 2u) == 0)
             {
                 uint8_t cc = ops[i+1].r1;
                 if (ops[i+3].r1 == CC_E) cc ^= 1;
-                ops[i].flags |= 4u;
+                if (op != IR_TEST_RR64 && op != IR_TEST_RR32) ops[i].flags |= 4u;
                 ops[i+1].op = IR_NOP;
                 ops[i+2].op = IR_NOP;
                 ops[i+3].r1 = cc;
                 continue;
             }
+
+            // 1E: Struct/field offset folding: `ADD_RI64 RAX, off1; LOAD RAX, [RAX + off2]` -> `LOAD RAX, [RAX + off1 + off2]`
+            if (op == IR_ADD_RI64 && ops[i].r1 == RAX && i + 1 < c_e &&
+                !is_tgt_c(i+1) && (ops[i+1].flags & 0x30u) == 0 &&
+                ops[i+1].r1 == RAX && ops[i+1].r2 == RAX)
+            {
+                uint8_t lop = ops[i+1].op;
+                if (lop == IR_MOV_RM64 || lop == IR_MOV_RM32 || lop == IR_MOVSXD_RM ||
+                    lop == IR_MOVSX_RM8 || lop == IR_MOVZX_RM8 ||
+                    lop == IR_MOVSX_RM16 || lop == IR_MOVZX_RM16) {
+                    int64_t sum = (int64_t)(int32_t)ops[i].imm + (int64_t)(int32_t)ops[i+1].imm;
+                    if (sum >= -2147483648LL && sum <= 2147483647LL) {
+                        ops[i].op = IR_NOP;
+                        ops[i+1].imm = (uint64_t)sum;
+                        continue;
+                    }
+                }
+            }
         }
     }
     __syncwarp();
-    if (has_setjmp) return;
+    if (has_asm || has_setjmp) return;
 
     uint64_t t_s2cand = (d_opt_tr && lane == 0) ? gpu_wall_clock64() : 0ULL;
 
@@ -933,10 +980,10 @@ __device__ inline void opt_regalloc_warp(
             if ((ops[i].flags & 0x30u) != 0) continue;
             if (op != IR_MOV_RR64 && op != IR_MOV_RR32 && op != IR_MOVSXD_RR) continue;
 
-            // 3A: Store-reload / copy-back elimination
+            // 3A: Store-reload / copy-back elimination (64-bit only; 32-bit `mov %eax, %r12d; mov %r12d, %eax`
+            // is NOT redundant because the second mov zero-extends the upper 32 bits of %rax!)
             if (i + 1 < c_e && !is_tgt_c(i+1) &&
-                ((op == IR_MOV_RR64 && ops[i+1].op == IR_MOV_RR64) ||
-                 (op == IR_MOV_RR32 && ops[i+1].op == IR_MOV_RR32)) &&
+                op == IR_MOV_RR64 && ops[i+1].op == IR_MOV_RR64 &&
                 ops[i].r1 == ops[i+1].r2 && ops[i].r2 == ops[i+1].r1) {
                 ops[i+1].op = IR_NOP;
                 continue;
@@ -997,6 +1044,26 @@ __device__ inline void opt_regalloc_warp(
                 ops[i+1] = {IR_MOV_RR64, RAX, p, 0, 0, 0};
                 ops[i+2].op = IR_NOP;
                 continue;
+            }
+
+            // 3F: Fold `MOV RAX, reg; [NOP*]; LOAD RAX, [RAX + disp]` -> `LOAD RAX, [reg + disp]`
+            if (op == IR_MOV_RR64 && ops[i].r1 == RAX && ops[i].r2 != RAX && ops[i].r2 != RSP) {
+                uint32_t k = i + 1;
+                uint32_t limit = (i + 4 < c_e) ? (i + 4) : c_e;
+                while (k < limit && ops[k].op == IR_NOP && !is_tgt_c(k)) {
+                    k++;
+                }
+                if (k < limit && !is_tgt_c(k) && (ops[k].flags & 0x30u) == 0 &&
+                    ops[k].r1 == RAX && ops[k].r2 == RAX) {
+                    uint8_t lop = ops[k].op;
+                    if (lop == IR_MOV_RM64 || lop == IR_MOV_RM32 || lop == IR_MOVSXD_RM ||
+                        lop == IR_MOVSX_RM8 || lop == IR_MOVZX_RM8 ||
+                        lop == IR_MOVSX_RM16 || lop == IR_MOVZX_RM16) {
+                        ops[i].op = IR_NOP;
+                        ops[k].r2 = ops[i].r2;
+                        continue;
+                    }
+                }
             }
         }
     }
@@ -1116,7 +1183,9 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_MOV_SYM_32S:   a.mov_sym_32s(o.r1, (uint32_t)o.imm); break;
             case IR_MOV_RIP_RM64: { uint8_t sg = (o.flags >> 4) & 3u; if (sg) a.set_next_seg(sg); a.mov_rip_rm64(o.r1, (uint32_t)o.imm); break; }
             case IR_ADD_RR64: a.add_rr64(o.r1, o.r2); break;
+            case IR_ADC_RR64: a.adc_rr64(o.r1, o.r2); break;
             case IR_SUB_RR64: a.sub_rr64(o.r1, o.r2); break;
+            case IR_SBB_RR64: a.sbb_rr64(o.r1, o.r2); break;
             case IR_AND_RR64: a.and_rr64(o.r1, o.r2); break;
             case IR_OR_RR64:  a.or_rr64(o.r1, o.r2); break;
             case IR_XOR_RR64: a.xor_rr64(o.r1, o.r2); break;

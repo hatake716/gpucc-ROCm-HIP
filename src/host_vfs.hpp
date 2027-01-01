@@ -33,6 +33,15 @@ struct MultiPchPlan {
     std::vector<int8_t>  tu_pch_id;
 };
 
+struct TuManifestMeta {
+    std::string out_path;
+    std::string basename_val;
+    std::string modname_val;
+    std::string modident_val;
+    std::string modfile_val;
+    std::vector<std::string> extra_inc_dirs;
+};
+
 // ============================================================
 // Lightweight Reusable Host Thread Pool (zero per-level spawn overhead!)
 // ============================================================
@@ -374,9 +383,11 @@ struct HostVfsBuilder {
     std::vector<FilePayload> payloads;
     uint32_t cur_data_off = 0;
 
-    std::vector<std::vector<int32_t>> file_direct_incs;
-    std::vector<std::vector<int32_t>> file_pre_def_incs;
-    std::vector<uint8_t>              file_has_computed_inc;
+    std::vector<std::vector<int32_t>>   file_direct_incs;
+    std::vector<std::vector<int32_t>>   file_pre_def_incs;
+    std::vector<uint8_t>                file_has_computed_inc;
+    std::vector<std::vector<VfsIncReq>> file_unresolved_incs;
+    std::vector<uint8_t>                file_has_extra_dep;
     std::unordered_map<std::string, int32_t> path_to_id;
     std::unordered_set<std::string> missing_paths;
     std::unordered_map<std::string, int32_t> angle_inc_cache;
@@ -418,9 +429,11 @@ struct HostVfsBuilder {
 
     // Built in build_host(), uploaded in upload_to_gpu()
     std::vector<VfsLookupSlot> built_htab;
-    uint32_t built_hash_cap = 0;
+    uint32_t              built_hash_cap = 0;
     std::vector<uint32_t> built_inc_off;
     std::vector<uint32_t> built_inc_len;
+    uint32_t              shared_inc_count = 0;
+    std::vector<uint32_t> built_extra_inc_ids;
     std::vector<int32_t>  built_force_fids;
 
     // Contiguous packed upload buffer (either local owned or pointing to daemon_cache->reusable_upload_buf!)
@@ -428,7 +441,7 @@ struct HostVfsBuilder {
     char*  upload_ptr = nullptr;
     size_t upload_total_bytes = 0;
     uint32_t raw_data_size = 0;
-    size_t off_paths = 0, off_files = 0, off_hash = 0, off_inc_off = 0, off_inc_len = 0, off_predefs = 0;
+    size_t off_paths = 0, off_files = 0, off_hash = 0, off_inc_off = 0, off_inc_len = 0, off_extra_inc_ids = 0, off_predefs = 0;
 
     DaemonVfsCache* daemon_cache = nullptr;
 
@@ -982,6 +995,8 @@ struct HostVfsBuilder {
         file_direct_incs.emplace_back();
         file_pre_def_incs.emplace_back();
         file_has_computed_inc.push_back(has_comp ? 1 : 0);
+        file_unresolved_incs.emplace_back();
+        file_has_extra_dep.push_back(0);
         path_to_id[rf.np] = id;
         bfs.push(id);
         return id;
@@ -1070,6 +1085,8 @@ struct HostVfsBuilder {
         file_direct_incs.emplace_back();
         file_pre_def_incs.emplace_back();
         file_has_computed_inc.push_back(0);
+        file_unresolved_incs.emplace_back();
+        file_has_extra_dep.push_back(0);
         path_to_id[vpath] = id;
         return id;
     }
@@ -1166,12 +1183,12 @@ struct HostVfsBuilder {
                 out.used_angle_fallback = true;
                 auto ait = angle_inc_cache.find(jb.rel);
                 if (ait != angle_inc_cache.end()) { out.existing_fid = ait->second; return; }
-                for (int k = 0; k < (int)inc_dirs.size(); k++) {
+                for (int k = 0; k < (int)shared_inc_count; k++) {
                     if (probe_inc_dir(k, jb.rel, out)) return;
                 }
             } else {
                 int start_idx = jb.inc_dir_id + 1;
-                for (int k = start_idx; k < (int)inc_dirs.size(); k++) {
+                for (int k = start_idx; k < (int)shared_inc_count; k++) {
                     if (probe_inc_dir(k, jb.rel, out)) return;
                 }
             }
@@ -1198,6 +1215,7 @@ struct HostVfsBuilder {
             int32_t fid = level[i];
             const auto& rq_vec = get_file_incs(fid);
             std::vector<int32_t> resolved_all, resolved_pre;
+            std::vector<VfsIncReq> unresolved;
             resolved_all.reserve(rq_vec.size());
             resolved_pre.reserve(rq_vec.size());
             for (size_t r = 0; r < rq_vec.size(); r++) {
@@ -1206,10 +1224,13 @@ struct HostVfsBuilder {
                 if (target >= 0) {
                     resolved_all.push_back(target);
                     if (rq_vec[r].pre_def) resolved_pre.push_back(target);
+                } else {
+                    unresolved.push_back(rq_vec[r]);
                 }
             }
             file_direct_incs[fid] = std::move(resolved_all);
             file_pre_def_incs[fid] = std::move(resolved_pre);
+            file_unresolved_incs[fid] = std::move(unresolved);
         }
     }
 
@@ -1330,12 +1351,20 @@ struct HostVfsBuilder {
         // linux/netdevice.h, linux/pci.h, acpi/acpi.h, linux/blkdev.h, FFmpeg codec headers) are NEVER dropped!
         const uint32_t min_df = (nt >= 256) ? 4u : 3u;
         const uint64_t min_cb = (force_fids.empty() ? 24576ULL : 65536ULL);
+        std::vector<uint64_t> extra_dep_bs(W, 0);
+        for (uint32_t f = 0; f < nf; f++) {
+            if (files[f].include_dir_id >= (int32_t)shared_inc_count ||
+                (f < file_has_extra_dep.size() && file_has_extra_dep[f] != 0)) {
+                extra_dep_bs[f >> 6] |= (1ULL << (f & 63u));
+            }
+        }
         struct Cand { int32_t fid; uint64_t cbytes; uint64_t score; uint64_t bs_hash; double avg_pos; const uint64_t* bs; };
         std::vector<Cand> raw_cands;
         raw_cands.reserve(512);
         for (uint32_t h = 0; h < nf; h++) {
             if (direct_freq[h] < min_df) continue;
             if (forced_bs[h >> 6] & (1ULL << (h & 63u))) continue;
+            if (extra_dep_bs[h >> 6] & (1ULL << (h & 63u))) continue;
             if (files[h].guard_hash == 0) continue;
             if (!force_fids.empty()) {
                 std::string hp(paths_buf.data() + files[h].path_off, files[h].path_len);
@@ -1344,6 +1373,11 @@ struct HostVfsBuilder {
             int32_t sl = uniq_hdr_slot[h];
             if (sl < 0) continue;
             const uint64_t* bs = hdr_closures.data() + (size_t)sl * W;
+            bool touches_extra = false;
+            for (uint32_t w = 0; w < W; w++) {
+                if (bs[w] & extra_dep_bs[w]) { touches_extra = true; break; }
+            }
+            if (touches_extra) continue;
             uint64_t cb = bitset_bytes(bs);
             if (cb < min_cb) continue;
             uint32_t hw = h >> 6;
@@ -1778,7 +1812,8 @@ struct HostVfsBuilder {
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
         DaemonVfsCache* dcache = nullptr,
-        const std::vector<std::pair<std::string, std::string>>& prefix_maps = {})
+        const std::vector<std::pair<std::string, std::string>>& prefix_maps = {},
+        const std::vector<TuManifestMeta>* tu_meta = nullptr)
     {
         daemon_cache = dcache;
         close_inc_dir_fds();
@@ -1787,6 +1822,9 @@ struct HostVfsBuilder {
         file_direct_incs.clear();
         file_pre_def_incs.clear();
         file_has_computed_inc.clear();
+        file_unresolved_incs.clear();
+        file_has_extra_dep.clear();
+        built_extra_inc_ids.clear();
 
         char cwdbuf[4096];
         if (::getcwd(cwdbuf, sizeof(cwdbuf))) cached_cwd = cwdbuf;
@@ -1808,6 +1846,40 @@ struct HostVfsBuilder {
             inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
             inc_dirs.push_back("/usr/include");
         }
+        shared_inc_count = (uint32_t)inc_dirs.size();
+
+        std::vector<std::vector<uint32_t>> per_tu_extra_ids(tu_paths.size());
+        if (tu_meta && !tu_meta->empty()) {
+            std::unordered_map<std::string, uint32_t> dir_to_inc_id;
+            dir_to_inc_id.reserve(shared_inc_count * 2 + 32);
+            for (uint32_t k = 0; k < shared_inc_count; k++) {
+                dir_to_inc_id.emplace(inc_dirs[k], k);
+            }
+            for (size_t t = 0; t < tu_paths.size() && t < tu_meta->size(); t++) {
+                const auto& ex_dirs = (*tu_meta)[t].extra_inc_dirs;
+                if (ex_dirs.empty()) continue;
+                auto& dst = per_tu_extra_ids[t];
+                dst.reserve(ex_dirs.size());
+                for (const auto& ed : ex_dirs) {
+                    if (ed.empty()) continue;
+                    std::string np_ed = norm_path(make_abs(ed));
+                    auto dit = dir_to_inc_id.find(np_ed);
+                    uint32_t iid = 0;
+                    if (dit != dir_to_inc_id.end()) {
+                        iid = dit->second;
+                    } else {
+                        iid = (uint32_t)inc_dirs.size();
+                        inc_dirs.push_back(np_ed);
+                        dir_to_inc_id.emplace(std::move(np_ed), iid);
+                    }
+                    if (iid >= shared_inc_count &&
+                        std::find(dst.begin(), dst.end(), iid) == dst.end()) {
+                        dst.push_back(iid);
+                    }
+                }
+            }
+        }
+
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
             inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1922,11 +1994,48 @@ struct HostVfsBuilder {
             }
         }
 
+        if (tu_meta && !tu_meta->empty()) {
+            std::unordered_map<int32_t, size_t> seen_tu_meta_idx;
+            seen_tu_meta_idx.reserve(tu_file_ids.size() * 2 + 16);
+            auto store_meta_str = [&](const std::string& val, uint32_t& out_off, uint32_t& out_len) {
+                if (val.empty()) { out_off = 0; out_len = 0; return; }
+                out_off = (uint32_t)paths_buf.size();
+                out_len = (uint32_t)val.size();
+                paths_buf.append(val);
+                paths_buf.push_back('\0');
+            };
+            for (size_t t = 0; t < tu_file_ids.size() && t < tu_meta->size(); t++) {
+                int32_t fid = tu_file_ids[t];
+                const auto& m = (*tu_meta)[t];
+                auto it = seen_tu_meta_idx.find(fid);
+                if (it != seen_tu_meta_idx.end()) {
+                    const auto& pm = (*tu_meta)[it->second];
+                    if (pm.basename_val != m.basename_val || pm.modname_val != m.modname_val ||
+                        pm.modident_val != m.modident_val || pm.modfile_val != m.modfile_val ||
+                        per_tu_extra_ids[it->second] != per_tu_extra_ids[t]) {
+                        fprintf(stderr, "gpucc: duplicate input file %s with conflicting --tu-manifest metadata\n",
+                                tu_paths[t].c_str());
+                        return {};
+                    }
+                    continue;
+                }
+                seen_tu_meta_idx.emplace(fid, t);
+                VfsFileEntry& fe = files[fid];
+                store_meta_str(m.basename_val, fe.tu_basename_off, fe.tu_basename_len);
+                store_meta_str(m.modname_val,  fe.tu_modname_off,  fe.tu_modname_len);
+                store_meta_str(m.modident_val, fe.tu_modident_off, fe.tu_modident_len);
+                store_meta_str(m.modfile_val,  fe.tu_modfile_off,  fe.tu_modfile_len);
+                fe.extra_inc_start = (uint32_t)built_extra_inc_ids.size();
+                fe.extra_inc_count = (uint32_t)per_tu_extra_ids[t].size();
+                for (uint32_t eid : per_tu_extra_ids[t]) built_extra_inc_ids.push_back(eid);
+            }
+        }
+
         built_force_fids.clear();
         for (auto& fi : force_includes) {
             int32_t fid = load_file(make_abs(fi), -1, bfs);
             if (fid < 0) {
-                for (int k = 0; k < (int)inc_dirs.size(); k++) {
+                for (int k = 0; k < (int)shared_inc_count; k++) {
                     fid = load_file(inc_dirs[k] + "/" + fi, k, bfs);
                     if (fid >= 0) break;
                 }
@@ -1963,6 +2072,230 @@ struct HostVfsBuilder {
             }
             if (!sibling_batch.empty()) {
                 load_files_parallel(sibling_batch, false, bfs);
+            }
+        }
+
+        if (!built_extra_inc_ids.empty()) {
+            const size_t phase_a_nf = files.size();
+            std::vector<uint8_t> phase_b_shared_done(phase_a_nf, 1);
+
+            struct ExtraGroup {
+                std::vector<uint32_t> extra_ids;
+                std::vector<int32_t>  tu_fids;
+            };
+            std::unordered_map<std::string, size_t> eg_map;
+            std::vector<ExtraGroup> egroups;
+            for (size_t t = 0; t < tu_file_ids.size(); t++) {
+                int32_t tfid = tu_file_ids[t];
+                const VfsFileEntry& tfe = files[tfid];
+                if (tfe.extra_inc_count == 0) continue;
+                std::string key;
+                key.resize(tfe.extra_inc_count * sizeof(uint32_t));
+                memcpy(&key[0], &built_extra_inc_ids[tfe.extra_inc_start], key.size());
+                auto it = eg_map.find(key);
+                if (it == eg_map.end()) {
+                    size_t idx = egroups.size();
+                    eg_map.emplace(std::move(key), idx);
+                    ExtraGroup g;
+                    g.extra_ids.assign(
+                        built_extra_inc_ids.begin() + tfe.extra_inc_start,
+                        built_extra_inc_ids.begin() + tfe.extra_inc_start + tfe.extra_inc_count);
+                    g.tu_fids.push_back(tfid);
+                    egroups.push_back(std::move(g));
+                } else {
+                    egroups[it->second].tu_fids.push_back(tfid);
+                }
+            }
+
+            std::vector<uint8_t> vis_e;
+            auto sync_vecs = [&]() {
+                if (files.size() > phase_b_shared_done.size()) phase_b_shared_done.resize(files.size(), 0);
+                if (files.size() > vis_e.size()) vis_e.resize(files.size(), 0);
+            };
+            auto load_and_sync = [&](const std::string& np, int32_t inc_id) -> int32_t {
+                std::queue<int32_t> dq;
+                int32_t res = load_file(np, inc_id, dq, false);
+                sync_vecs();
+                return res;
+            };
+            auto probe_shared_dir = [&](int k, const std::string& rel) -> int32_t {
+                std::string np = norm_path(inc_dirs[k] + "/" + rel);
+                auto pit = path_to_id.find(np);
+                if (pit != path_to_id.end()) return pit->second;
+                if (missing_paths.count(np)) return -1;
+                return load_and_sync(np, k);
+            };
+
+            for (const auto& eg : egroups) {
+                const auto& E = eg.extra_ids;
+                vis_e.assign(files.size(), 0);
+                std::queue<int32_t> eq;
+                bool preloaded_E = false;
+                for (int32_t tfid : eg.tu_fids) {
+                    if (tfid >= 0 && !vis_e[tfid]) { vis_e[tfid] = 1; eq.push(tfid); }
+                }
+                auto probe_in_E = [&](int32_t cur_inc_dir, const std::string& rel, bool is_next) -> int32_t {
+                    size_t e_start = 0;
+                    if (is_next && cur_inc_dir >= (int32_t)shared_inc_count) {
+                        e_start = E.size();
+                        for (size_t ei = 0; ei < E.size(); ei++) {
+                            if ((int32_t)E[ei] == cur_inc_dir) { e_start = ei + 1; break; }
+                        }
+                    }
+                    for (size_t ei = e_start; ei < E.size(); ei++) {
+                        uint32_t k = E[ei];
+                        std::string np = norm_path(inc_dirs[k] + "/" + rel);
+                        auto pit = path_to_id.find(np);
+                        if (pit != path_to_id.end()) {
+                            int32_t efid = pit->second;
+                            file_has_extra_dep[efid] = 1;
+                            return efid;
+                        }
+                        if (missing_paths.count(np)) continue;
+                        int32_t efid = load_and_sync(np, (int32_t)k);
+                        if (efid >= 0) {
+                            file_has_extra_dep[efid] = 1;
+                            return efid;
+                        }
+                    }
+                    return -1;
+                };
+
+                while (!eq.empty()) {
+                    int32_t u = eq.front();
+                    eq.pop();
+                    sync_vecs();
+                    if (u < 0 || (size_t)u >= files.size()) continue;
+
+                    if (file_has_computed_inc[u] && !preloaded_E) {
+                        preloaded_E = true;
+                        std::vector<std::pair<std::string, int32_t>> ex_batch;
+                        for (uint32_t k : E) {
+                            std::vector<std::string> found;
+                            found.reserve(64);
+                            if (scan_dir_headers_posix(inc_dirs[k], found, 400)) {
+                                for (auto& p : found) ex_batch.emplace_back(std::move(p), (int32_t)k);
+                            }
+                        }
+                        if (!ex_batch.empty()) {
+                            std::queue<int32_t> dq;
+                            auto loaded_ids = load_files_parallel(ex_batch, false, dq);
+                            sync_vecs();
+                            for (int32_t lfid : loaded_ids) {
+                                if (lfid >= 0) {
+                                    file_has_extra_dep[lfid] = 1;
+                                    if (!vis_e[lfid]) { vis_e[lfid] = 1; eq.push(lfid); }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!phase_b_shared_done[u]) {
+                        phase_b_shared_done[u] = 1;
+                        if (files[u].include_dir_id >= (int32_t)shared_inc_count) {
+                            file_has_extra_dep[u] = 1;
+                        }
+                        std::string cur_dir(paths_buf.c_str() + files[u].dir_off, files[u].dir_len);
+                        int32_t cur_inc_dir = files[u].include_dir_id;
+                        std::vector<VfsIncReq> rq_vec = get_file_incs(u);
+                        std::vector<int32_t> resolved_all, resolved_pre;
+                        std::vector<VfsIncReq> unresolved;
+                        resolved_all.reserve(rq_vec.size());
+                        resolved_pre.reserve(rq_vec.size());
+                        for (size_t r = 0; r < rq_vec.size(); r++) {
+                            const auto& rq = rq_vec[r];
+                            int32_t target = -1;
+                            if (rq.is_quoted && !rq.is_next) {
+                                std::string qnp = norm_path(cur_dir + "/" + rq.rel);
+                                auto pit = path_to_id.find(qnp);
+                                if (pit != path_to_id.end()) target = pit->second;
+                                else if (!missing_paths.count(qnp)) target = load_and_sync(qnp, cur_inc_dir);
+                            }
+                            if (target < 0 && !rq.is_next) {
+                                auto ait = angle_inc_cache.find(rq.rel);
+                                if (ait != angle_inc_cache.end()) {
+                                    target = ait->second;
+                                } else {
+                                    for (int k = 0; k < (int)shared_inc_count; k++) {
+                                        target = probe_shared_dir(k, rq.rel);
+                                        if (target >= 0) break;
+                                    }
+                                }
+                            } else if (target < 0 && rq.is_next && cur_inc_dir < (int32_t)shared_inc_count) {
+                                for (int k = cur_inc_dir + 1; k < (int)shared_inc_count; k++) {
+                                    target = probe_shared_dir(k, rq.rel);
+                                    if (target >= 0) break;
+                                }
+                            }
+                            if (target >= 0) {
+                                resolved_all.push_back(target);
+                                if (rq.pre_def) resolved_pre.push_back(target);
+                            } else {
+                                unresolved.push_back(rq);
+                            }
+                        }
+                        file_direct_incs[u] = std::move(resolved_all);
+                        file_pre_def_incs[u] = std::move(resolved_pre);
+                        file_unresolved_incs[u] = std::move(unresolved);
+                    }
+
+                    for (size_t vi = 0; vi < file_direct_incs[u].size(); vi++) {
+                        int32_t v = file_direct_incs[u][vi];
+                        if (v >= 0 && !vis_e[v]) { vis_e[v] = 1; eq.push(v); }
+                    }
+                    int32_t cur_inc_dir = files[u].include_dir_id;
+                    std::vector<VfsIncReq> unres_copy = file_unresolved_incs[u];
+                    for (const auto& rq : unres_copy) {
+                        int32_t tfid = probe_in_E(cur_inc_dir, rq.rel, rq.is_next);
+                        if (tfid >= 0) {
+                            file_has_extra_dep[u] = 1;
+                            file_has_extra_dep[tfid] = 1;
+                            if (!vis_e[tfid]) { vis_e[tfid] = 1; eq.push(tfid); }
+                        }
+                    }
+                }
+            }
+
+            // Truncate file_pre_def_incs[tfid] before any E-resolved #include or extra-dep header
+            // so plan_multi_pch never skips a private extra-I header via composite PCH!
+            for (int32_t tfid : tu_file_ids) {
+                const VfsFileEntry& tfe = files[tfid];
+                if (tfe.extra_inc_count == 0) continue;
+                const auto& rq_vec = get_file_incs(tfid);
+                const auto& pdefs = file_pre_def_incs[tfid];
+                std::string cur_dir(paths_buf.c_str() + tfe.dir_off, tfe.dir_len);
+                size_t pidx = 0;
+                bool stop = false;
+                for (size_t r = 0; r < rq_vec.size() && !stop; r++) {
+                    const auto& rq = rq_vec[r];
+                    if (!rq.pre_def) break;
+                    int32_t hit = -1;
+                    if (rq.is_quoted && !rq.is_next) {
+                        auto pit = path_to_id.find(norm_path(cur_dir + "/" + rq.rel));
+                        if (pit != path_to_id.end()) hit = pit->second;
+                    }
+                    if (hit < 0 && !rq.is_next) {
+                        for (uint32_t k = 0; k < shared_inc_count; k++) {
+                            auto pit = path_to_id.find(norm_path(inc_dirs[k] + "/" + rq.rel));
+                            if (pit != path_to_id.end()) { hit = pit->second; break; }
+                        }
+                    }
+                    if (hit >= 0) {
+                        if (file_has_extra_dep[hit] != 0) { stop = true; break; }
+                        if (pidx < pdefs.size() && pdefs[pidx] == hit) pidx++;
+                    } else {
+                        for (uint32_t ei = 0; ei < tfe.extra_inc_count; ei++) {
+                            uint32_t k = built_extra_inc_ids[tfe.extra_inc_start + ei];
+                            if (path_to_id.count(norm_path(inc_dirs[k] + "/" + rq.rel))) {
+                                stop = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (pidx < file_pre_def_incs[tfid].size()) {
+                    file_pre_def_incs[tfid].resize(pidx);
+                }
             }
         }
 
@@ -2005,6 +2338,7 @@ struct HostVfsBuilder {
         off_hash    = pos; pos += al64(sizeof(VfsLookupSlot) * cap);
         off_inc_off = pos; pos += al64(sizeof(uint32_t) * inc_dirs.size());
         off_inc_len = pos; pos += al64(sizeof(uint32_t) * inc_dirs.size());
+        off_extra_inc_ids = pos; pos += al64(sizeof(uint32_t) * std::max<size_t>(1, built_extra_inc_ids.size()));
         off_predefs = pos; pos += al64(predefs.size() + 16);
 
         char* up = daemon_cache ? daemon_cache->ensure_pinned_upload(pos) : nullptr;
@@ -2032,6 +2366,10 @@ struct HostVfsBuilder {
         memcpy(upload_ptr + off_hash,    built_htab.data(),    sizeof(VfsLookupSlot) * cap);
         memcpy(upload_ptr + off_inc_off, built_inc_off.data(), sizeof(uint32_t) * inc_dirs.size());
         memcpy(upload_ptr + off_inc_len, built_inc_len.data(), sizeof(uint32_t) * inc_dirs.size());
+        if (!built_extra_inc_ids.empty()) {
+            memcpy(upload_ptr + off_extra_inc_ids, built_extra_inc_ids.data(),
+                   sizeof(uint32_t) * built_extra_inc_ids.size());
+        }
         memcpy(upload_ptr + off_predefs, predefs.data(),       predefs.size());
         memset(upload_ptr + off_predefs + predefs.size(), 0, 16);
 
@@ -2048,6 +2386,7 @@ struct HostVfsBuilder {
         out_vfs.num_files    = (uint32_t)files.size();
         out_vfs.hash_cap     = built_hash_cap;
         out_vfs.num_inc_dirs = (uint32_t)inc_dirs.size();
+        out_vfs.shared_inc_count = shared_inc_count;
         out_vfs.predefs_len  = (uint32_t)predefs.size();
 
         char* d_slab = nullptr;
@@ -2064,6 +2403,8 @@ struct HostVfsBuilder {
         out_vfs.d_hash    = (VfsLookupSlot*)(d_slab + off_hash);
         out_vfs.d_inc_off = (uint32_t*)(d_slab + off_inc_off);
         out_vfs.d_inc_len = (uint32_t*)(d_slab + off_inc_len);
+        out_vfs.d_extra_inc_ids = built_extra_inc_ids.empty() ? nullptr : (uint32_t*)(d_slab + off_extra_inc_ids);
+        out_vfs.num_extra_inc_ids = (uint32_t)built_extra_inc_ids.size();
         out_vfs.d_predefs = d_slab + off_predefs;
         out_vfs.d_keys    = out_vfs.d_paths;
         out_vfs.num_force_inc = (uint32_t)(built_force_fids.size() < 8 ? built_force_fids.size() : 8);
@@ -2198,9 +2539,11 @@ struct HostVfsBuilder {
 
         mix_str(env_key);
         mix_str(predefs);
-        // Include inc_dirs directory mtimes so adding a shadowing header invalidates PCH too!
-        mix_u64((uint64_t)inc_dirs.size());
-        for (const auto& d : inc_dirs) {
+        // Include shared inc_dirs directory mtimes so adding a shadowing header invalidates PCH too!
+        uint32_t sig_inc_cnt = (shared_inc_count <= inc_dirs.size()) ? shared_inc_count : (uint32_t)inc_dirs.size();
+        mix_u64((uint64_t)sig_inc_cnt);
+        for (uint32_t k = 0; k < sig_inc_cnt; k++) {
+            const auto& d = inc_dirs[k];
             DirStatInfo dsi = get_dir_stat(d);
             mix_str(d);
             mix_u64(dsi.exists ? 1ULL : 0ULL);

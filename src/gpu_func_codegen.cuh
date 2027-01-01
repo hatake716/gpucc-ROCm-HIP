@@ -239,6 +239,7 @@ struct ParChunkResult {
     uint32_t num_labels;
     uint32_t num_gotos;
     uint32_t abort_flag;
+    uint32_t abort_reason;
     int32_t  err_code;
     uint32_t ended_dead;
 
@@ -385,6 +386,7 @@ struct FuncCompilerT {
     uint32_t                 par_root_scope_depth;
     bool                     par_in_chunk;
     bool                     par_chunk_abort;
+    uint32_t                 par_abort_reason;
     bool                     par_ifchain_top;
     bool                     par_ifchain_has_more;
 #endif
@@ -461,6 +463,45 @@ struct FuncCompilerT {
             }
         }
         return false;
+    }
+
+    __device__ __noinline__ void prepare_par_seq_locals(uint32_t s, uint32_t e) {
+        if (num_locals == 0 || s >= e) return;
+        uint64_t all_bloom = 0ULL;
+        for (uint32_t i = 0; i < num_locals; i++) {
+            all_bloom |= (1ULL << (sc->locals[i].name_hash & 63u));
+        }
+        bool any_cleared = false;
+        for (uint32_t p = s; p < e; p++) {
+            if (__ldg(cur.kinds + p) != TK_IDENT) continue;
+            uint64_t vh = __ldg(cur.vals + p);
+            if (((all_bloom >> (vh & 63u)) & 1ULL) == 0ULL) continue;
+            uint32_t lp = p;
+            while (lp > s && __ldg(cur.kinds + lp - 1u) == TK_LPAREN) lp--;
+            bool has_unary_amp = false;
+            if (lp > s && __ldg(cur.kinds + lp - 1u) == TK_AMP) {
+                uint8_t pk2 = (lp > s + 1u) ? __ldg(cur.kinds + lp - 2u) : TK_SEMI;
+                if (pk2 != TK_IDENT && pk2 != TK_INT && pk2 != TK_CHAR && pk2 != TK_FLOAT &&
+                    pk2 != TK_STR && pk2 != TK_RBRACK && pk2 != TK_INC && pk2 != TK_DEC) {
+                    has_unary_amp = true;
+                }
+            }
+            bool is_mut = is_token_lval_mut(p, s, e);
+            if (!has_unary_amp && !is_mut) continue;
+            int32_t li = find_local(vh, cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p));
+            if (li < 0) continue;
+            if (has_unary_amp) {
+                mark_local_addr_taken((uint32_t)li);
+                if (sc->locals[li].known_kind == 1) {
+                    sc->locals[li].known_kind = 0;
+                    any_cleared = true;
+                }
+            } else if (is_mut && sc->locals[li].known_kind == 1) {
+                sc->locals[li].known_kind = 0;
+                any_cleared = true;
+            }
+        }
+        if (any_cleared) const_memo_epoch++;
     }
 
     __device__ __noinline__ void invalidate_mutated_locals(uint32_t s, uint32_t e) {
@@ -7063,6 +7104,7 @@ struct FuncCompilerT {
 #ifdef GPUCC_ARCH_D_ONLY
         if (par_in_chunk && scope_depth <= par_root_scope_depth) {
             par_chunk_abort = true;
+            if (!par_abort_reason) par_abort_reason = 1u;
             return;
         }
 #endif
@@ -9121,7 +9163,7 @@ struct FuncCompilerT {
                         }
                     }
                     if (!skip_kern_bool && !block_dead && !has_any_cleanup && num_locals < FC_MAX_LOCALS && switch_depth == 0) {
-                        invalidate_mutated_locals(par_desc->seq_start_tok, par_desc->seq_end_tok);
+                        prepare_par_seq_locals(par_desc->seq_start_tok, par_desc->seq_end_tok);
                         snapshot_par_state(*par_desc);
                         par_desc->hole_ir_pos = a.pos;
                         par_desc->sw_j_disp = UINT32_MAX;
@@ -9517,7 +9559,7 @@ struct FuncCompilerT {
                                 if (!arm_term && is_par_if && par_ifchain_has_more) {
                                     uint32_t j_end = a.jmp_rel32();
                                     if (par_chunk_res->num_exits < 128u) par_chunk_res->exit_patches[par_chunk_res->num_exits++] = j_end;
-                                    else par_chunk_abort = true;
+                                    else { par_chunk_abort = true; if (!par_abort_reason) par_abort_reason = 11u; }
                                 }
 #endif
                                 stmt_terminated = all_arms_terminated;
@@ -9566,7 +9608,7 @@ struct FuncCompilerT {
 #ifdef GPUCC_ARCH_D_ONLY
                         if (is_par_if && par_ifchain_has_more) {
                             if (par_chunk_res->num_exits < 128u) par_chunk_res->exit_patches[par_chunk_res->num_exits++] = j_end;
-                            else par_chunk_abort = true;
+                            else { par_chunk_abort = true; if (!par_abort_reason) par_abort_reason = 11u; }
                         } else
 #endif
                         if (sc->if_jmp_sp < 512) {
@@ -9608,7 +9650,7 @@ struct FuncCompilerT {
                     if (!arm_term && is_par_if && par_ifchain_has_more) {
                         uint32_t j_end = a.jmp_rel32();
                         if (par_chunk_res->num_exits < 128u) par_chunk_res->exit_patches[par_chunk_res->num_exits++] = j_end;
-                        else par_chunk_abort = true;
+                        else { par_chunk_abort = true; if (!par_abort_reason) par_abort_reason = 11u; }
                     }
 #endif
                     if (if_mrg_active) {
@@ -10503,6 +10545,7 @@ struct FuncCompilerT {
         par_root_scope_depth  = scope_depth;
         par_in_chunk          = true;
         par_chunk_abort       = false;
+        par_abort_reason      = 0u;
         par_ifchain_top       = (pd.mode == PAR_IFCHAIN) && (cur.kind() == TK_IF);
         par_ifchain_has_more  = (pd.mode == PAR_IFCHAIN) && (res.chunk_idx + 1u < pd.num_chunks);
 
@@ -10535,9 +10578,10 @@ struct FuncCompilerT {
             sc->local_addr_taken[w] = pd.snap_local_addr_taken[w];
         }
 
-        res.num_exits   = 0;
-        res.default_pos = -1;
-        res.abort_flag  = 0;
+        res.num_exits    = 0;
+        res.default_pos  = -1;
+        res.abort_flag   = 0;
+        res.abort_reason = 0;
 
         if (pd.mode == PAR_SWITCH) {
             switch_depth = 1;
@@ -10552,7 +10596,7 @@ struct FuncCompilerT {
         bool ended_dead = false;
         if (pd.mode == PAR_IFCHAIN) {
             gen_stmt(1);
-            if (cur.pos < cur.end) par_chunk_abort = true;
+            if (cur.pos < cur.end) { par_chunk_abort = true; if (!par_abort_reason) par_abort_reason = 3u; }
             ended_dead = stmt_terminated;
         } else {
             bool block_dead = false;
@@ -10583,6 +10627,7 @@ struct FuncCompilerT {
                 }
                 if (is_local_or_global_type_start()) {
                     par_chunk_abort = true;
+                    if (!par_abort_reason) par_abort_reason = 4u;
                     break;
                 }
                 gen_stmt(1);
@@ -10611,7 +10656,7 @@ struct FuncCompilerT {
             uint32_t jp = sc->gotos[g].jmp_disp_at;
             if (jp < a.cap && a.ops[jp].imm == UINT32_MAX) {
                 if (ug < 256u) res.gotos[ug++] = sc->gotos[g];
-                else { par_chunk_abort = true; break; }
+                else { par_chunk_abort = true; if (!par_abort_reason) par_abort_reason = 5u; break; }
             }
         }
 
@@ -10621,6 +10666,7 @@ struct FuncCompilerT {
         for (uint32_t b = 0; b < 256u; b++) local_hash_ptr[b] = -1;
         if (num_addr_labels > FC_MAX_LABELS) {
             par_chunk_abort = true;
+            if (!par_abort_reason) par_abort_reason = 6u;
         }
         for (uint32_t al = 0; al < num_addr_labels && !par_chunk_abort; al++) {
             const AddrLabelRec& ar = sc->addr_labels[al];
@@ -10636,7 +10682,7 @@ struct FuncCompilerT {
                     break;
                 }
             }
-            if (!found_al) par_chunk_abort = true;
+            if (!found_al) { par_chunk_abort = true; if (!par_abort_reason) par_abort_reason = 6u; }
         }
 
         // If a PAR_SEQ chunk changes compile-time constant knowledge for any pre-snapshot
@@ -10648,13 +10694,32 @@ struct FuncCompilerT {
                 bool snap_mut  = (((pd.snap_local_mutated[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL);
                 bool snap_asgn = (((pd.snap_local_assigned[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL);
                 bool snap_addr = (((pd.snap_local_addr_taken[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL);
-                if (sc->locals[i].known_kind != pd.snap_locals[i].known_kind ||
-                    is_local_addr_taken(i) != snap_addr ||
-                    (sc->locals[i].known_kind == 1 &&
-                     (sc->locals[i].enum_val != pd.snap_locals[i].enum_val ||
-                      is_local_mutated(i) != snap_mut ||
-                      is_local_assigned(i) != snap_asgn))) {
+                uint8_t skk = pd.snap_locals[i].known_kind;
+                uint8_t ckk = sc->locals[i].known_kind;
+                if (ckk != skk) {
                     par_chunk_abort = true;
+                    if (!par_abort_reason) par_abort_reason = (skk != 1u && ckk == 1u) ? 2u : 7u;
+                    break;
+                }
+                if (is_local_addr_taken(i) != snap_addr) {
+                    par_chunk_abort = true;
+                    if (!par_abort_reason) {
+                        if (skk != 1u) {
+                            uint8_t tk = env->types[sc->locals[i].type_id].kind;
+                            bool is_scl = (tk == TY_BOOL || tk == TY_PTR || (tk >= TY_I8 && tk <= TY_U128));
+                            par_abort_reason = is_scl ? 17u : 16u;
+                        } else {
+                            par_abort_reason = 18u;
+                        }
+                    }
+                    break;
+                }
+                if (ckk == 1u &&
+                    (sc->locals[i].enum_val != pd.snap_locals[i].enum_val ||
+                     is_local_mutated(i) != snap_mut ||
+                     is_local_assigned(i) != snap_asgn)) {
+                    par_chunk_abort = true;
+                    if (!par_abort_reason) par_abort_reason = 18u;
                     break;
                 }
             }
@@ -10662,9 +10727,17 @@ struct FuncCompilerT {
 
         if (par_chunk_abort || has_any_cleanup || a.overflow || err_code != 0 ||
             nc > 256u || num_breaks > 256u || num_conts > 128u || num_rets > 128u || num_labels > 128u) {
-            res.abort_flag = 1u;
-            res.ir_len     = 0;
-            res.err_code   = a.overflow ? -98 : err_code;
+            uint32_t ar = par_abort_reason;
+            if (!ar) {
+                if (has_any_cleanup) ar = 8u;
+                else if (a.overflow) ar = 9u;
+                else if (err_code != 0) ar = 10u;
+                else ar = 12u;
+            }
+            res.abort_flag   = 1u;
+            res.abort_reason = ar;
+            res.ir_len       = 0;
+            res.err_code     = a.overflow ? -98 : err_code;
             return;
         }
 
